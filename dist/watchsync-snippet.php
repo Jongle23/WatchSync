@@ -2127,7 +2127,7 @@ table.sync td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical
     <p class="foot-brand">Dill Powered Entertainment</p>
     <p>Copyright &copy; <?php echo date('Y'); ?> <a href="https://nighthawk.club">Nighthawk Club</a></p>
     <p>Hosted by Nighthawk | <a href="https://cyaonda.net" rel="noopener">Nick Dill Jr.</a></p>
-    <p>Designed by <a href="https://jongle.me" rel="noopener">Jongle</a> with AI Assistance</p>
+    <p>Built by <a href="https://jongle.me" rel="noopener">Jongle</a></p>
   </footer>
 </div>
 
