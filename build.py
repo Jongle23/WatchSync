@@ -34,6 +34,7 @@ If an anchor below stops matching, the source changed in that region:
 fix the anchor here rather than hand-editing dist/.
 """
 
+import os
 import sys
 import pathlib
 import subprocess
@@ -50,7 +51,7 @@ PLUGIN_LICENSE = PLUGIN_DIR / "LICENSE.md"
 LICENSE = ROOT / "LICENSE.md"
 PLUGIN_ZIP = ROOT / "dist" / "watchsync.zip"
 
-PLUGIN_VERSION = "1.0.0"   # bump on every plugin release
+PLUGIN_VERSION = "1.1.0"   # bump on every plugin release
 
 OLD_HEAD = """define('TMDB_API_KEY', '');           // optional
 define('DB_FILE', __DIR__ . '/watchsync.sqlite');
@@ -88,7 +89,10 @@ NEW_HEAD = HOOK_OPEN + """
     }
 """ + SESSION
 
-PLUGIN_HEAD = HOOK_OPEN + """
+# The plugin can start earlier than the snippet: plugins_loaded runs before the
+# theme and everything hooked on init, all of which this app skips anyway.
+# (The snippet stays on init — Code Snippets itself runs during plugins_loaded.)
+PLUGIN_HEAD = HOOK_OPEN.replace("add_action('init',", "add_action('plugins_loaded',") + """
     if (!defined('TMDB_API_KEY')) define('TMDB_API_KEY', (string) get_option('watchsync_tmdb_key', ''));
     if (!defined('DB_FILE')) define('DB_FILE', watchsync_db_file());
 """ + SESSION
@@ -242,6 +246,10 @@ An existing Code Snippets database (wp-content/uploads/watchsync.sqlite) is move
 == Changelog ==
 
 = {PLUGIN_VERSION} =
+* Placeholder members: add people to a room without an account, then merge them into the real person when they join.
+* Faster loading: one request for first paint, cached reel on repeat visits, no session queueing behind Plex, starts before the theme loads.
+
+= 1.0.0 =
 * First release as a WordPress plugin.
 
 Built by Jongle - https://jongle.me
@@ -296,7 +304,8 @@ def lint(path: pathlib.Path, label: str) -> bool:
     """php -l the file and node --check its inline JS. Both are optional tools."""
     ok = True
     try:
-        r = subprocess.run(["php", "-l", str(path)], capture_output=True, text=True)
+        # PHP=/path/to/php.exe python build.py  — when php isn't on PATH (e.g. WAMP)
+        r = subprocess.run([os.environ.get("PHP", "php"), "-l", str(path)], capture_output=True, text=True)
         if r.returncode != 0:
             print(f"  {label}: PHP SYNTAX ERROR\n{r.stdout}{r.stderr}")
             ok = False

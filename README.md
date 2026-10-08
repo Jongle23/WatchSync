@@ -20,6 +20,9 @@ no dependencies — PHP + SQLite + vanilla JS in one file.
 - **See the whole room** — each title's progress bar carries a pin per member;
   the filled portion is the point *everyone* has reached ("safe through"), and
   the bar lights up when everybody's in sync.
+- **Placeholder members** — add people to a room who don't have an account,
+  keep their place with the projectionist, and merge them into the real person
+  when they join (their progress and room seats carry over).
 - **Plex integration** — sign in with Plex, sync any show from your own watch
   history with a before/after confirmation, and optionally keep it updating
   daily and at sign-in (forward-only, so group viewings are never clobbered).

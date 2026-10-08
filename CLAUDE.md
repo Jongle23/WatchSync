@@ -131,9 +131,14 @@ SQLite, auto-created on first run. **Migrations are additive only**, done as
 is harmless. Keep that pattern — the live database holds real data and there is
 no migration tooling or backup story.
 
+Migrations live in `watchsync_migrate()` and only run when `PRAGMA user_version`
+is below `WATCHSYNC_SCHEMA` (they used to run ~20 statements on every request).
+**Adding a migration step means bumping `WATCHSYNC_SCHEMA`**, or it never runs
+on existing databases.
+
 | Table | Purpose |
 |---|---|
-| `users` | name, bcrypt pass, Plex fields (`plex_id`, `plex_token`, `plex_username`, `plex_server_uri`, `plex_server_token`, `plex_machine_id`) |
+| `users` | name, bcrypt pass, placeholder fields (`placeholder`, `ph_name`, `ph_owner`), Plex fields (`plex_id`, `plex_token`, `plex_username`, `plex_server_uri`, `plex_server_token`, `plex_machine_id`) |
 | `auth_tokens` | SHA-256 hashes of 90-day login cookies |
 | `shows` | one row per title; `seasons` JSON map `{"1":13,"2":10}`, `airing` 1/0/NULL |
 | `progress` | per user+show: season, episode, watched, `status` (watching/watched/stalled), `plex_key`, `plex_auto`, `last_plex_sync` |
@@ -141,6 +146,17 @@ no migration tooling or backup story.
 | `members`, `room_shows` | membership; room programme with `sort_order` |
 | `plex_cache` | per-user watch history JSON, 15-minute TTL |
 | `meta` | key/value: `plex_cid` (stable Plex client id), `last_sweep` |
+
+**Placeholders** are `users` rows with `placeholder=1`: a seat in a room for
+someone without an account, positioned via the projectionist. Their login
+`name` is a random `~ph…` token (registration can't produce `~`), and the
+display name is in `ph_name` — so a placeholder never blocks the real person
+from registering that name. Select names with `WATCHSYNC_DISPLAY_NAME`. Every
+by-name lookup (login, user search, add-by-name, 1:1) must exclude them.
+`watchsync_placeholder_merge()` folds one into a real member (further-along
+position wins, they inherit its room seats); only the room creator or
+`ph_owner` may merge or remove one. `watchsync_prune_placeholders()` deletes
+placeholders left in no room — call it after anything that removes members.
 
 **Rooms vs 1:1 shares differ in a way that's easy to break:** a room shows only
 titles explicitly added to `room_shows` (its "programme"); a 1:1 share
@@ -243,7 +259,19 @@ aesthetic assumed — ask before any significant restyle.
 
 - **Optimistic UI.** Position changes repaint instantly and save in the
   background (`saveProgress`). The app is on WordPress, so round trips are slow —
-  never block the UI on a save.
+  never block the UI on a save. Wrap background saves in `trackSave()`: reel
+  reloads wait for them and refetch if you edited mid-flight, so a stale fetch
+  never paints an old position back.
+- **Loading is built around WordPress being slow per request.** First paint is
+  one `boot` call (me + reel + rooms). The last boot is cached in localStorage
+  (`nh_boot`, cleared on sign-out/delete) so repeat visits paint instantly, then
+  `applyLive()` swaps in live data, repainting only what changed. The page HTML
+  is buffered and served with an ETag, so revisits get a 304.
+- **Release the session lock.** PHP serialises a browser's requests on the
+  session file. The API dispatcher calls `session_write_close()` up front for
+  every action that doesn't write the session — keep new actions out of that
+  allow-list unless they set `$_SESSION`. Plex auto-sync is also throttled to
+  once per 10 minutes per user (`meta.autosync_<uid>`).
 - **Every async control shows a spinner** via `withBusy(btn, fn)`, which also
   disables the button against double-fires. `loadingIn(el)` fills a container.
 - **Escape all interpolated text** with `esc()`. Server output is JSON-only and

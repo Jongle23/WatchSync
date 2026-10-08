@@ -29,13 +29,24 @@ session_set_cookie_params([
 ]);
 session_start();
 
+define('WATCHSYNC_SCHEMA', 2);   // bump whenever watchsync_migrate() gains a step
+
 function watchsync_db(): PDO {
     static $pdo = null;
     if ($pdo) return $pdo;
     $pdo = new PDO('sqlite:' . DB_FILE);
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    $pdo->exec('PRAGMA journal_mode=WAL');
+    $pdo->exec('PRAGMA busy_timeout=5000');
     $pdo->exec('PRAGMA foreign_keys=ON');
+    $pdo->exec('PRAGMA synchronous=NORMAL');   // safe under WAL, much faster commits
+    // schema work only when the file is behind, not on every request
+    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < WATCHSYNC_SCHEMA) watchsync_migrate($pdo);
+    return $pdo;
+}
+
+/* Every step is idempotent, so two requests racing through here is harmless. */
+function watchsync_migrate(PDO $pdo): void {
+    $pdo->exec('PRAGMA journal_mode=WAL');
     $pdo->exec('CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT UNIQUE COLLATE NOCASE NOT NULL,
@@ -109,7 +120,13 @@ function watchsync_db(): PDO {
     foreach (["status TEXT DEFAULT 'watching'", 'plex_key TEXT', 'plex_auto INTEGER DEFAULT 0', 'last_plex_sync TEXT'] as $col) {
         try { $pdo->exec('ALTER TABLE progress ADD COLUMN ' . $col); } catch (PDOException $e) { /* exists */ }
     }
-    return $pdo;
+    // v2: placeholder members — managed seats with no login (see watchsync_placeholder_merge)
+    foreach (['placeholder INTEGER DEFAULT 0', 'ph_name TEXT', 'ph_owner INTEGER'] as $col) {
+        try { $pdo->exec('ALTER TABLE users ADD COLUMN ' . $col); } catch (PDOException $e) { /* exists */ }
+    }
+    $pdo->exec('CREATE INDEX IF NOT EXISTS members_user ON members (user_id)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS progress_show ON progress (show_id)');
+    $pdo->exec('PRAGMA user_version=' . WATCHSYNC_SCHEMA);
 }
 
 function watchsync_jout($data, int $status = 200): void {
@@ -133,6 +150,106 @@ function watchsync_member_of(int $gid, int $u): bool {
     $s->execute([$gid, $u]);
     return (bool)$s->fetchColumn();
 }
+/* Placeholders are stored as users with an unguessable login name (`~ph…`, which
+   registration can't produce) and the display name in ph_name, so they never block
+   a real person from taking that name later. Use this for display. */
+define('WATCHSYNC_DISPLAY_NAME', 'CASE WHEN u.placeholder=1 THEN u.ph_name ELSE u.name END');
+
+/* Fold a placeholder into a real member: progress moves over (keeping whichever
+   position is further along), they take the placeholder's seat in every room,
+   and the placeholder is deleted. */
+function watchsync_placeholder_merge(int $pid, int $rid): void {
+    $d = watchsync_db();
+    $d->beginTransaction();
+    try {
+        $s = $d->prepare('SELECT show_id, season, episode, watched FROM progress WHERE user_id=?');
+        $s->execute([$pid]);
+        $theirs = $d->prepare('SELECT season, episode, watched FROM progress WHERE user_id=? AND show_id=?');
+        $move = $d->prepare('UPDATE progress SET user_id=? WHERE user_id=? AND show_id=?');
+        $upd = $d->prepare('UPDATE progress SET season=?, episode=?, watched=?, updated=CURRENT_TIMESTAMP
+                            WHERE user_id=? AND show_id=?');
+        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $p) {
+            $theirs->execute([$rid, (int)$p['show_id']]);
+            $r = $theirs->fetch(PDO::FETCH_ASSOC);
+            if (!$r) { $move->execute([$rid, $pid, (int)$p['show_id']]); continue; }
+            $ahead = (int)$p['season'] > (int)$r['season']
+                || ((int)$p['season'] === (int)$r['season'] && (int)$p['episode'] > (int)$r['episode']);
+            $upd->execute([$ahead ? (int)$p['season'] : (int)$r['season'],
+                           $ahead ? (int)$p['episode'] : (int)$r['episode'],
+                           max((int)$p['watched'], (int)$r['watched']), $rid, (int)$p['show_id']]);
+        }
+        $d->prepare('DELETE FROM progress WHERE user_id=?')->execute([$pid]);
+        $d->prepare('INSERT OR IGNORE INTO members (group_id, user_id) SELECT group_id, ? FROM members WHERE user_id=?')
+          ->execute([$rid, $pid]);
+        $d->prepare('DELETE FROM members WHERE user_id=?')->execute([$pid]);
+        $d->prepare('DELETE FROM users WHERE id=? AND placeholder=1')->execute([$pid]);
+        $d->commit();
+    } catch (Throwable $e) {
+        $d->rollBack();
+        throw $e;
+    }
+}
+/* Placeholders live only inside rooms; once they're in none, they go. */
+function watchsync_prune_placeholders(): void {
+    $d = watchsync_db();
+    $orphans = 'SELECT id FROM users WHERE placeholder=1 AND id NOT IN (SELECT user_id FROM members)';
+    $d->exec("DELETE FROM progress WHERE user_id IN ($orphans)");
+    $d->exec("DELETE FROM users WHERE id IN ($orphans)");
+}
+
+/* ---- payloads shared by their own endpoints and the one-shot `boot` ---- */
+function watchsync_me_payload(array $u): array {
+    return ['id' => (int)$u['id'], 'name' => $u['name'],
+            'plex' => ['connected' => !empty($u['plex_token']),
+                       'username' => $u['plex_username'] ?: null,
+                       'machine' => $u['plex_machine_id'] ?: null]];
+}
+function watchsync_my_shows(int $u): array {
+    $s = watchsync_db()->prepare('SELECT s.*, p.season, p.episode, p.watched, p.status,
+                               p.plex_key, p.plex_auto, p.updated
+                        FROM progress p JOIN shows s ON s.id = p.show_id
+                        WHERE p.user_id=? ORDER BY p.updated DESC');
+    $s->execute([$u]);
+    $shows = $s->fetchAll(PDO::FETCH_ASSOC);
+    // which of your rooms have this title on their programme
+    $r = watchsync_db()->prepare('SELECT rs.show_id, g.id, g.name FROM members m
+                        JOIN groups_ g ON g.id = m.group_id
+                        JOIN room_shows rs ON rs.group_id = g.id
+                        WHERE m.user_id = ?
+                        ORDER BY g.name COLLATE NOCASE');
+    $r->execute([$u]);
+    $byShow = [];
+    foreach ($r->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $byShow[(int)$row['show_id']][] = ['id' => (int)$row['id'], 'name' => $row['name']];
+    }
+    foreach ($shows as &$sh) $sh['rooms'] = $byShow[(int)$sh['id']] ?? [];
+    unset($sh);
+    return $shows;
+}
+function watchsync_groups(int $u): array {
+    $s = watchsync_db()->prepare('SELECT g.id, g.name, g.code, g.is_direct, g.created_by,
+                               (SELECT COUNT(*) FROM members m2 WHERE m2.group_id=g.id) AS member_count
+                        FROM groups_ g JOIN members m ON m.group_id=g.id
+                        WHERE m.user_id=? ORDER BY g.is_direct, g.name COLLATE NOCASE');
+    $s->execute([$u]);
+    $groups = $s->fetchAll(PDO::FETCH_ASSOC);
+    $roomQ = watchsync_db()->prepare('SELECT s.image FROM room_shows rs JOIN shows s ON s.id=rs.show_id
+                            WHERE rs.group_id=? AND s.image IS NOT NULL
+                            ORDER BY rs.added DESC LIMIT 5');
+    $directQ = watchsync_db()->prepare('SELECT s.image, MAX(p.updated) AS u FROM members m
+                              JOIN progress p ON p.user_id=m.user_id
+                              JOIN shows s ON s.id=p.show_id
+                              WHERE m.group_id=? AND s.image IS NOT NULL
+                              GROUP BY s.id ORDER BY u DESC LIMIT 5');
+    foreach ($groups as &$g) {
+        $q = ((int)$g['is_direct'] === 1) ? $directQ : $roomQ;
+        $q->execute([(int)$g['id']]);
+        $g['posters'] = array_column($q->fetchAll(PDO::FETCH_ASSOC), 'image');
+    }
+    unset($g);
+    return $groups;
+}
+
 function watchsync_invite_code(): string {
     $chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
     do {
@@ -739,6 +856,13 @@ $api = $_GET['api'] ?? null;
 if ($api !== null) {
     $in = watchsync_body();
     watchsync_remember_restore();
+    // PHP holds the session file locked for the whole request, so one slow call
+    // (a Plex probe) would queue every other call from the same browser behind it.
+    // Only these actions write the session; everything else releases it now.
+    if (!in_array($api, ['register', 'login', 'logout', 'me', 'boot', 'account_delete',
+                         'plex_pin_start', 'plex_pin_resume', 'plex_pin_check'], true)) {
+        session_write_close();
+    }
     switch ($api) {
 
     case 'register': {
@@ -758,7 +882,7 @@ if ($api !== null) {
     }
 
     case 'login': {
-        $s = watchsync_db()->prepare('SELECT * FROM users WHERE name=?');
+        $s = watchsync_db()->prepare('SELECT * FROM users WHERE name=? AND COALESCE(placeholder,0)=0');
         $s->execute([trim($in['name'] ?? '')]);
         $u = $s->fetch(PDO::FETCH_ASSOC);
         if (!$u || !password_verify((string)($in['pass'] ?? ''), $u['pass'])) watchsync_jerr('Wrong name or password.', 401);
@@ -782,10 +906,11 @@ if ($api !== null) {
         $u = watchsync_uid();
         $q = trim($in['q'] ?? '');
         if ($q === '') {
-            $s = watchsync_db()->prepare('SELECT id, name FROM users WHERE id != ? ORDER BY name COLLATE NOCASE LIMIT 50');
+            $s = watchsync_db()->prepare('SELECT id, name FROM users WHERE id != ? AND COALESCE(placeholder,0)=0
+                                ORDER BY name COLLATE NOCASE LIMIT 50');
             $s->execute([$u]);
         } else {
-            $s = watchsync_db()->prepare("SELECT id, name FROM users WHERE id != ? AND name LIKE ? ESCAPE '!'"
+            $s = watchsync_db()->prepare("SELECT id, name FROM users WHERE id != ? AND COALESCE(placeholder,0)=0 AND name LIKE ? ESCAPE '!'"
                 . " ORDER BY name COLLATE NOCASE LIMIT 20");
             $s->execute([$u, '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $q) . '%']);
         }
@@ -798,10 +923,19 @@ if ($api !== null) {
         if (empty($_SESSION['uid'])) watchsync_jout(['user' => null, 'plex_pending' => $pend]);
         $u = watchsync_user_row((int)$_SESSION['uid']);
         if (!$u) { session_destroy(); watchsync_jout(['user' => null]); }
-        watchsync_jout(['user' => ['id' => (int)$u['id'], 'name' => $u['name'],
-                         'plex' => ['connected' => !empty($u['plex_token']),
-                                    'username' => $u['plex_username'] ?: null,
-                                    'machine' => $u['plex_machine_id'] ?: null]]]);
+        watchsync_jout(['user' => watchsync_me_payload($u)]);
+    }
+
+    case 'boot': {   // first paint in one round trip: me + reel + rooms (each boots WordPress)
+        $pend = !empty($_SESSION['plex_pin'])
+             && (time() - (int)($_SESSION['plex_pin_at'] ?? 0)) < 1800;
+        if (empty($_SESSION['uid'])) watchsync_jout(['user' => null, 'plex_pending' => $pend]);
+        $u = watchsync_user_row((int)$_SESSION['uid']);
+        if (!$u) { session_destroy(); watchsync_jout(['user' => null]); }
+        session_write_close();
+        $uid = (int)$u['id'];
+        watchsync_jout(['user' => watchsync_me_payload($u),
+                        'shows' => watchsync_my_shows($uid), 'groups' => watchsync_groups($uid)]);
     }
 
     case 'plex_pin_start': {   // public — begins the Plex sign-in / link flow
@@ -1129,6 +1263,12 @@ if ($api !== null) {
     case 'plex_autosync': {   // runs on sign-in; piggybacks the daily all-user sweep
         $u = watchsync_uid();
         $n = 0;
+        // every page load asks; Plex is only actually polled once per 10 minutes per person
+        $k = 'autosync_' . $u;
+        $s = watchsync_db()->prepare('SELECT v FROM meta WHERE k=?');
+        $s->execute([$k]);
+        if ((int)$s->fetchColumn() > time() - 600) watchsync_jout(['ok' => true, 'updated' => 0, 'skipped' => true]);
+        watchsync_db()->prepare('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)')->execute([$k, (string)time()]);
         try { $n = watchsync_plex_autosync_for($u); } catch (Throwable $e) { /* non-fatal */ }
         try { watchsync_plex_sweep_if_due(); } catch (Throwable $e) { /* non-fatal */ }
         watchsync_jout(['ok' => true, 'updated' => $n]);
@@ -1171,6 +1311,7 @@ if ($api !== null) {
         $d->prepare('DELETE FROM progress WHERE user_id=?')->execute([$u]);
         $d->prepare('DELETE FROM auth_tokens WHERE user_id=?')->execute([$u]);
         $d->prepare('DELETE FROM users WHERE id=?')->execute([$u]);
+        watchsync_prune_placeholders();
         watchsync_remember_forget();
         session_destroy();
         watchsync_jout(['ok' => true]);
@@ -1284,28 +1425,7 @@ if ($api !== null) {
         watchsync_jout(['ok' => true]);
     }
 
-    case 'my_shows': {
-        $u = watchsync_uid();
-        $s = watchsync_db()->prepare('SELECT s.*, p.season, p.episode, p.watched, p.status,
-                                   p.plex_key, p.plex_auto, p.updated
-                            FROM progress p JOIN shows s ON s.id = p.show_id
-                            WHERE p.user_id=? ORDER BY p.updated DESC');
-        $s->execute([$u]);
-        $shows = $s->fetchAll(PDO::FETCH_ASSOC);
-        // which of your rooms have this title on their programme
-        $r = watchsync_db()->prepare('SELECT rs.show_id, g.id, g.name FROM room_shows rs
-                            JOIN groups_ g ON g.id = rs.group_id
-                            JOIN members m ON m.group_id = g.id AND m.user_id = ?
-                            ORDER BY g.name COLLATE NOCASE');
-        $r->execute([$u]);
-        $byShow = [];
-        foreach ($r->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $byShow[(int)$row['show_id']][] = ['id' => (int)$row['id'], 'name' => $row['name']];
-        }
-        foreach ($shows as &$sh) $sh['rooms'] = $byShow[(int)$sh['id']] ?? [];
-        unset($sh);
-        watchsync_jout(['shows' => $shows]);
-    }
+    case 'my_shows': { watchsync_jout(['shows' => watchsync_my_shows(watchsync_uid())]); }
 
     case 'group_create': {
         $u = watchsync_uid();
@@ -1321,7 +1441,7 @@ if ($api !== null) {
 
     case 'direct_create': {
         $u = watchsync_uid();
-        $s = watchsync_db()->prepare('SELECT id, name FROM users WHERE name=?');
+        $s = watchsync_db()->prepare('SELECT id, name FROM users WHERE name=? AND COALESCE(placeholder,0)=0');
         $s->execute([trim($in['username'] ?? '')]);
         $other = $s->fetch(PDO::FETCH_ASSOC);
         if (!$other) watchsync_jerr('No one by that name here yet.');
@@ -1362,7 +1482,7 @@ if ($api !== null) {
         $s = watchsync_db()->prepare('SELECT is_direct FROM groups_ WHERE id=?');
         $s->execute([$gid]);
         if ($s->fetchColumn()) watchsync_jerr('One-to-one shares stay one-to-one.');
-        $s = watchsync_db()->prepare('SELECT id FROM users WHERE name=?');
+        $s = watchsync_db()->prepare('SELECT id FROM users WHERE name=? AND COALESCE(placeholder,0)=0');
         $s->execute([trim($in['username'] ?? '')]);
         $oid = $s->fetchColumn();
         if (!$oid) watchsync_jerr('No one by that name here yet.');
@@ -1379,7 +1499,12 @@ if ($api !== null) {
         $s->execute([$gid]);
         $g = $s->fetch(PDO::FETCH_ASSOC);
         if (!$g || !watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
-        if ($target !== $u && (int)$g['created_by'] !== $u) watchsync_jerr('Only the room creator can remove others.', 403);
+        if ($target !== $u && (int)$g['created_by'] !== $u) {
+            // whoever added a placeholder can also take it back out
+            $s = watchsync_db()->prepare('SELECT ph_owner FROM users WHERE id=? AND placeholder=1');
+            $s->execute([$target]);
+            if ((int)$s->fetchColumn() !== $u) watchsync_jerr('Only the room creator can remove others.', 403);
+        }
         watchsync_db()->prepare('DELETE FROM members WHERE group_id=? AND user_id=?')->execute([$gid, $target]);
         // dissolve empty rooms and broken direct shares
         $s = watchsync_db()->prepare('SELECT COUNT(*) FROM members WHERE group_id=?');
@@ -1389,6 +1514,50 @@ if ($api !== null) {
             watchsync_db()->prepare('DELETE FROM members WHERE group_id=?')->execute([$gid]);
             watchsync_db()->prepare('DELETE FROM groups_ WHERE id=?')->execute([$gid]);
         }
+        watchsync_prune_placeholders();
+        watchsync_jout(['ok' => true]);
+    }
+
+    case 'placeholder_add': {   // a seat for someone without an account, managed by the room
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        $d = watchsync_db();
+        $s = $d->prepare('SELECT is_direct FROM groups_ WHERE id=?');
+        $s->execute([$gid]);
+        if ($s->fetchColumn()) watchsync_jerr('One-to-one shares stay one-to-one.');
+        $name = trim($in['name'] ?? '');
+        if (!preg_match('/^[\w .\-]{2,24}$/u', $name)) watchsync_jerr('Name: 2–24 letters, numbers, spaces.');
+        $s = $d->prepare('SELECT COUNT(*), SUM(u.ph_name = ? COLLATE NOCASE) FROM members m JOIN users u ON u.id=m.user_id
+                          WHERE m.group_id=? AND u.placeholder=1');
+        $s->execute([$name, $gid]);
+        [$count, $dupe] = $s->fetch(PDO::FETCH_NUM);
+        if ((int)$dupe) watchsync_jerr('There is already a placeholder called that in this room.');
+        if ((int)$count >= 30) watchsync_jerr('A room can hold up to 30 placeholders.');
+        $d->prepare("INSERT INTO users (name, pass, placeholder, ph_name, ph_owner) VALUES (?, '', 1, ?, ?)")
+          ->execute(['~ph' . bin2hex(random_bytes(8)), $name, $u]);
+        $pid = (int)$d->lastInsertId();
+        $d->prepare('INSERT INTO members (group_id, user_id) VALUES (?,?)')->execute([$gid, $pid]);
+        watchsync_jout(['ok' => true, 'user_id' => $pid]);
+    }
+
+    case 'placeholder_merge': {   // the real person joined: fold the placeholder into them
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        $pid = (int)($in['placeholder_id'] ?? 0); $rid = (int)($in['user_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        $d = watchsync_db();
+        $s = $d->prepare('SELECT created_by FROM groups_ WHERE id=?');
+        $s->execute([$gid]);
+        $creator = (int)$s->fetchColumn();
+        $s = $d->prepare('SELECT ph_owner FROM users WHERE id=? AND placeholder=1');
+        $s->execute([$pid]);
+        $owner = $s->fetchColumn();
+        if ($owner === false || !watchsync_member_of($gid, $pid)) watchsync_jerr('That placeholder is not in this room.');
+        if ($creator !== $u && (int)$owner !== $u)
+            watchsync_jerr('Only the room creator, or whoever added this placeholder, can merge it.', 403);
+        $s = $d->prepare('SELECT 1 FROM users WHERE id=? AND COALESCE(placeholder,0)=0');
+        $s->execute([$rid]);
+        if (!$s->fetchColumn() || !watchsync_member_of($gid, $rid)) watchsync_jerr('Pick someone who has joined this room.');
+        watchsync_placeholder_merge($pid, $rid);
         watchsync_jout(['ok' => true]);
     }
 
@@ -1408,33 +1577,11 @@ if ($api !== null) {
         if ((int)$s->fetchColumn() !== $u) watchsync_jerr('Only the room creator can close it.', 403);
         watchsync_db()->prepare('DELETE FROM members WHERE group_id=?')->execute([$gid]);
         watchsync_db()->prepare('DELETE FROM groups_ WHERE id=?')->execute([$gid]);
+        watchsync_prune_placeholders();
         watchsync_jout(['ok' => true]);
     }
 
-    case 'groups': {
-        $u = watchsync_uid();
-        $s = watchsync_db()->prepare('SELECT g.id, g.name, g.code, g.is_direct, g.created_by,
-                                   (SELECT COUNT(*) FROM members m2 WHERE m2.group_id=g.id) AS member_count
-                            FROM groups_ g JOIN members m ON m.group_id=g.id
-                            WHERE m.user_id=? ORDER BY g.is_direct, g.name COLLATE NOCASE');
-        $s->execute([$u]);
-        $groups = $s->fetchAll(PDO::FETCH_ASSOC);
-        $roomQ = watchsync_db()->prepare('SELECT s.image FROM room_shows rs JOIN shows s ON s.id=rs.show_id
-                                WHERE rs.group_id=? AND s.image IS NOT NULL
-                                ORDER BY rs.added DESC LIMIT 5');
-        $directQ = watchsync_db()->prepare('SELECT s.image, MAX(p.updated) AS u FROM members m
-                                  JOIN progress p ON p.user_id=m.user_id
-                                  JOIN shows s ON s.id=p.show_id
-                                  WHERE m.group_id=? AND s.image IS NOT NULL
-                                  GROUP BY s.id ORDER BY u DESC LIMIT 5');
-        foreach ($groups as &$g) {
-            $q = ((int)$g['is_direct'] === 1) ? $directQ : $roomQ;
-            $q->execute([(int)$g['id']]);
-            $g['posters'] = array_column($q->fetchAll(PDO::FETCH_ASSOC), 'image');
-        }
-        unset($g);
-        watchsync_jout(['groups' => $groups]);
-    }
+    case 'groups': { watchsync_jout(['groups' => watchsync_groups(watchsync_uid())]); }
 
     case 'group_detail': {
         $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
@@ -1443,8 +1590,10 @@ if ($api !== null) {
         $s = $d->prepare('SELECT id, name, code, is_direct, created_by FROM groups_ WHERE id=?');
         $s->execute([$gid]);
         $g = $s->fetch(PDO::FETCH_ASSOC);
-        $s = $d->prepare('SELECT u.id, u.name FROM members m JOIN users u ON u.id=m.user_id
-                          WHERE m.group_id=? ORDER BY u.name COLLATE NOCASE');
+        $s = $d->prepare('SELECT u.id, ' . WATCHSYNC_DISPLAY_NAME . ' AS name,
+                                 COALESCE(u.placeholder,0) AS placeholder, u.ph_owner
+                          FROM members m JOIN users u ON u.id=m.user_id
+                          WHERE m.group_id=? ORDER BY COALESCE(u.placeholder,0), name COLLATE NOCASE');
         $s->execute([$gid]);
         $members = $s->fetchAll(PDO::FETCH_ASSOC);
         $ids = array_column($members, 'id');
@@ -1519,6 +1668,13 @@ if ($api !== null) {
 }
 
 /* ======================= FRONT-END (SPA) =========================== */
+
+// The page holds no personal data (that all arrives over the API), so it's
+// buffered and hashed: repeat visits revalidate with a 304 instead of
+// re-downloading ~150 KB. Hashing the output (not the file's mtime) keeps
+// this correct in the Code Snippets build, which has no real file.
+session_write_close();
+ob_start();
 ?><!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1545,7 +1701,9 @@ if ($api !== null) {
 <meta name="theme-color" content="#0c0a08">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Limelight&family=Alegreya+Sans:ital,wght@0,400;0,500;0,700;1,400&family=Oswald:wght@400;500&display=swap" rel="stylesheet">
+<!-- fonts load without blocking first paint; display=swap shows fallbacks meanwhile -->
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Limelight&family=Alegreya+Sans:ital,wght@0,400;0,500;0,700;1,400&family=Oswald:wght@400;500&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=Limelight&family=Alegreya+Sans:ital,wght@0,400;0,500;0,700;1,400&family=Oswald:wght@400;500&display=swap" rel="stylesheet"></noscript>
 <style>
 :root {
   --house:   #0c0a08;   /* lights-down black */
@@ -1881,6 +2039,26 @@ button:disabled { opacity: .7; cursor: wait; }
 }
 .chip .x { cursor: pointer; color: var(--dust); border: 0; background: none; padding: 0 2px; font-weight: 700; }
 .chip .x:hover { color: var(--curtain); }
+.chip.ph { border-style: dashed; background: transparent; }
+.chip .tag {
+  font-family: Oswald, sans-serif; font-size: 9px; letter-spacing: .2em;
+  text-transform: uppercase; color: var(--dust);
+}
+.chip .merge { cursor: pointer; color: var(--marquee); border: 0; background: none; padding: 0 2px; font-size: 13px; }
+.chip .merge:hover { color: var(--bulb); }
+
+/* ---------- skeletons: card-shaped placeholders while the first load runs ---------- */
+.skel .sk {
+  background: linear-gradient(90deg, var(--velvet2) 0%, #2a1f1a 50%, var(--velvet2) 100%);
+  background-size: 200% 100%; border-radius: 4px;
+}
+.skel .sk.poster { width: 62px; height: 88px; border-radius: 6px; }
+.skel .sk.line { height: 12px; margin: 6px 0; }
+.skel .sk.bar { height: 22px; margin: 10px 0 6px; }
+@media (prefers-reduced-motion: no-preference) {
+  .skel .sk { animation: shimmer 1.3s linear infinite; }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+}
 .code-pill {
   font-family: Oswald, sans-serif; letter-spacing: .3em; color: var(--marquee);
   border: 1px dashed var(--marquee); border-radius: 8px; padding: 4px 10px 4px 13px;
@@ -2073,6 +2251,14 @@ table.sync td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical
           <input id="room-add-name" placeholder="Add someone by name" maxlength="24">
           <button id="btn-room-add" class="ghost">Add</button>
         </div>
+        <div class="hidden" id="room-ph-row" style="margin-top:8px;">
+          <div class="row">
+            <input id="room-ph-name" placeholder="No account? Add a placeholder" maxlength="24">
+            <button id="btn-room-ph" class="ghost">Add placeholder</button>
+          </div>
+          <p class="small muted" style="margin:6px 0 0;">Placeholders can't sign in — set their position with the projectionist below.
+            When they join for real, use &#8644; on their chip to merge.</p>
+        </div>
         <div class="row" style="margin-top:8px;">
           <button class="ghost small" id="btn-rename">Rename</button>
           <button class="ghost small" id="btn-leave">Leave room</button>
@@ -2108,7 +2294,7 @@ table.sync td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical
           <select id="sync-target" style="width:auto;flex:0 0 auto;"></select>
           <button id="btn-sync-apply">Apply</button>
         </div>
-        <p class="small muted" style="margin:8px 0 0;">Any member can set everyone — or one person — to an exact position on a title.</p>
+        <p class="small muted" style="margin:8px 0 0;">Any member can set everyone — or one person, placeholders included — to an exact position on a title.</p>
       </div>
       <p class="eyebrow">Where everyone is</p>
       <p class="small muted" style="margin-top:-4px;">“Safe through” is the furthest point <em>everyone</em> tracking a title has reached — spoil nothing past it.</p>
@@ -2178,6 +2364,47 @@ async function withBusy(btn, fn) {
     btn.style.minWidth = "";
   }
 }
+/* Card-shaped stand-ins for the very first load (no cached copy yet). */
+function skeletonIn(el, n) {
+  el.innerHTML = Array.from({ length: n }, () =>
+    '<div class="show skel" aria-hidden="true"><div class="sk poster"></div><div>' +
+    '<div class="sk line" style="width:72%"></div><div class="sk line" style="width:38%"></div>' +
+    '<div class="sk bar"></div></div></div>').join("");
+}
+function skeletonRooms(el) {
+  el.innerHTML = '<div class="card skel" aria-hidden="true"><div class="sk line" style="width:40%"></div>' +
+    '<div class="sk line" style="width:22%"></div></div>';
+}
+
+/* ---------------- first-paint cache ----------------
+   The last reel + rooms live in localStorage so a repeat visit paints at once;
+   the live copy replaces it a moment later. Cleared on sign-out. */
+const CACHE_KEY = "nh_boot";
+function cacheRead() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+    return c && c.user && Array.isArray(c.shows) && Array.isArray(c.groups) ? c : null;
+  } catch (e) { return null; }
+}
+function cacheWrite() {
+  if (!ME || !ME.id) return;
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify({ user: ME, shows: MY, groups: GROUPS })); }
+  catch (e) { /* storage full or blocked — the cache is only a head start */ }
+}
+function cacheClear() { try { localStorage.removeItem(CACHE_KEY); } catch (e) { /* fine */ } }
+
+/* Your own edits save in the background. A reel fetched while one is in flight
+   would paint the old position back over it, so reloads wait for saves and
+   start over if you changed something meanwhile. */
+let EDITS = 0;
+const PENDING = new Set();
+function trackSave(p) {
+  EDITS++;
+  PENDING.add(p);
+  const done = () => PENDING.delete(p);
+  p.then(done, done);
+  return p;
+}
 
 /* ---------------- box-office backdrop ---------------- */
 let POSTERS_DONE = false;
@@ -2214,6 +2441,7 @@ async function paintPosters() {
 
 /* ---------------- auth ---------------- */
 function showAuth() {
+  STARTED = false;
   $("view-boot").classList.add("hidden");
   $("view-auth").classList.remove("hidden"); $("view-main").classList.add("hidden");
   if (pendingJoin()) {
@@ -2228,22 +2456,66 @@ function showAuth() {
   }
   paintPosters();
 }
+/* Paint the signed-in app from ME / MY / GROUPS as they stand (cached or live). */
 function showMain() {
   $("view-boot").classList.add("hidden");
   $("poster-field").classList.add("hidden");
   $("view-auth").classList.add("hidden"); $("view-main").classList.remove("hidden");
   $("me-name").textContent = ME.name;
   paintAccount();
+  renderMyList();
+  renderRooms();
+}
+/* Just signed in: show the app's shape straight away, then fill it in. */
+async function enterMain() {
+  $("view-boot").classList.add("hidden");
+  $("poster-field").classList.add("hidden");
+  $("view-auth").classList.add("hidden"); $("view-main").classList.remove("hidden");
+  $("me-name").textContent = (ME && ME.name) || "";
+  skeletonIn($("my-shows"), 3);
+  skeletonRooms($("rooms-list"));
+  const seq = EDITS;
+  try {
+    const j = await api("boot");
+    if (!j.user) { showAuth(); return; }
+    applyLive(j, seq);
+  } catch (e) { flash(e.message); }
+}
+/* Live boot payload in: swap it in, repainting only what actually changed. */
+function applyLive(j, seq) {
+  const onScreen = !$("view-main").classList.contains("hidden") && ME && +ME.id === +j.user.id;
+  const fresh = (j.shows || []).map(normalizeShow);
+  const editedMeanwhile = seq !== EDITS;
+  const reelSame = JSON.stringify(fresh) === JSON.stringify(MY);
+  const roomsSame = JSON.stringify(j.groups || []) === JSON.stringify(GROUPS);
+  ME = j.user;
+  if (!editedMeanwhile) MY = fresh;
+  GROUPS = j.groups || [];
+  if (!onScreen) showMain();
+  else {
+    $("me-name").textContent = ME.name;
+    paintAccount();
+    if (!reelSame && !editedMeanwhile) renderMyList();
+    if (!roomsSame) renderRooms();
+  }
+  if (editedMeanwhile) loadMyShows();
+  else cacheWrite();
+  afterSignIn();
+}
+/* Once per sign-in, after the live check: invite links and Plex auto-sync. */
+let STARTED = false;
+function afterSignIn() {
+  if (STARTED) return;
+  STARTED = true;
   consumeInvite();
-  api("plex_autosync").then((r) => {
-    if (r.updated) {
-      flash("Plex auto-sync moved " + r.updated + " title" + (r.updated > 1 ? "s" : "") + " forward.", true);
-      loadMyShows();
-    }
-  }).catch(() => {});
-  loadingIn($("my-shows"));
-  loadingIn($("rooms-list"));
-  loadMyShows(); loadRooms();
+  if (ME.plex && ME.plex.connected) {
+    api("plex_autosync").then((r) => {
+      if (r.updated) {
+        flash("Plex auto-sync moved " + r.updated + " title" + (r.updated > 1 ? "s" : "") + " forward.", true);
+        loadMyShows();
+      }
+    }).catch(() => {});
+  }
 }
 function pendingJoin() {
   const p = new URLSearchParams(window.location.search).get("join");
@@ -2278,8 +2550,22 @@ async function boot() {
     if (new URLSearchParams(window.location.search).has("plexreturn")) {
       if (await finishPlexReturn()) return;
     }
-    const j = await api("me");
-    if (j.user) { ME = j.user; showMain(); return; }
+    const cached = cacheRead();
+    if (cached) {   // paint the last visit's reel at once; the live copy follows
+      ME = cached.user;
+      MY = cached.shows.map(normalizeShow);
+      GROUPS = cached.groups;
+      showMain();
+    }
+    const seq = EDITS;
+    let j;
+    try { j = await api("boot"); }
+    catch (e) {
+      if (ME) { flash("Couldn't reach the server — showing your reel from last time."); return; }
+      throw e;
+    }
+    if (j.user) { applyLive(j, seq); return; }
+    cacheClear(); ME = null; MY = []; GROUPS = [];
     if (j.plex_pending && await resumePlex(true)) return;   // Plex never bounced back — finish it here
     showAuth();
     if (j.plex_pending) $("btn-plex-finish").classList.remove("hidden");
@@ -2292,15 +2578,18 @@ async function doAuth(action, btn) {
     try {
       const j = await api(action, { name, pass });
       ME = { name: j.name };
-      const me = await api("me"); ME = me.user;
-      showMain();
+      await enterMain();
     } catch (e) { flash(e.message); }
   });
 }
 $("btn-login").onclick = (e) => doAuth("login", e.currentTarget);
 $("btn-register").onclick = (e) => doAuth("register", e.currentTarget);
 $("auth-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") doAuth("login", $("btn-login")); });
-$("btn-logout").onclick = async () => { await api("logout"); ME = null; showAuth(); };
+$("btn-logout").onclick = async () => {
+  cacheClear(); ME = null; MY = []; GROUPS = []; CURRENT_ROOM = null;
+  await api("logout").catch(() => {});
+  showAuth();
+};
 
 /* ---------------- tabs ---------------- */
 function selectTab(which) {
@@ -2313,7 +2602,7 @@ function selectTab(which) {
   $("pane-room").classList.add("hidden");
 }
 $("tab-shows").onclick = () => selectTab("shows");
-$("tab-rooms").onclick = () => { selectTab("rooms"); loadingIn($("rooms-list")); loadRooms(); };
+$("tab-rooms").onclick = () => showRoomsList();
 $("tab-members").onclick = () => {
   selectTab("members");
   if (!$("members-list").innerHTML) doMemberSearch();
@@ -2342,7 +2631,7 @@ async function doSearch() {
 }
 function poster(img, title) {
   return img
-    ? '<img src="' + esc(img) + '" alt="" loading="lazy">'
+    ? '<img src="' + esc(img) + '" alt="" width="62" height="88" loading="lazy" decoding="async">'
     : '<div class="poster-fallback">' + esc((title || "?")[0].toUpperCase()) + "</div>";
 }
 function renderResult(s, i, kind, label) {
@@ -2513,17 +2802,23 @@ function renderMyList() {
   $("vault").innerHTML = vault.map(renderMyShow).join("");
 }
 async function loadMyShows() {
-  const j = await api("my_shows").catch(() => ({ shows: [] }));
+  await Promise.allSettled([...PENDING]);   // never fetch a reel older than your own edits
+  const seq = EDITS;
+  let j;
+  try { j = await api("my_shows"); }
+  catch (e) { flash("Couldn't refresh your reel — " + e.message); renderMyList(); return; }
+  if (seq !== EDITS) return loadMyShows();   // you changed something mid-fetch: go again
   MY = j.shows.map(normalizeShow);
   renderMyList();
+  cacheWrite();
 }
 function updateCard(s) {
   const card = document.querySelector('#my-shows [data-card="' + s.id + '"], #vault [data-card="' + s.id + '"]');
   if (card) card.outerHTML = renderMyShow(s);
 }
 function saveProgress(s) {   // fire-and-forget: UI already updated
-  api("progress", { show_id: s.id, season: s.season, episode: s.episode, watched: s.watched })
-    .catch((e) => flash(e.message));
+  trackSave(api("progress", { show_id: s.id, season: s.season, episode: s.episode, watched: s.watched }))
+    .then(cacheWrite, (e) => flash(e.message));
 }
 function reelChange(e) {
   const st = e.target.closest("select[data-status]");
@@ -2532,7 +2827,8 @@ function reelChange(e) {
     if (!s) return;
     s.status = st.value;
     renderMyList();   // card moves between reel and vault instantly
-    api("progress_status", { show_id: s.id, status: st.value }).catch((e2) => flash(e2.message));
+    trackSave(api("progress_status", { show_id: s.id, status: st.value }))
+      .then(cacheWrite, (e2) => flash(e2.message));
     return;
   }
   const rs = e.target.closest("select[data-goroomsel]");
@@ -2559,7 +2855,8 @@ function reelChange(e) {
     const s = MY.find((x) => x.id === +au.dataset.auto);
     if (!s) return;
     s.plex_auto = au.checked ? 1 : 0;
-    api("plex_auto_set", { show_id: s.id, on: au.checked }).catch((e2) => flash(e2.message));
+    trackSave(api("plex_auto_set", { show_id: s.id, on: au.checked }))
+      .then(cacheWrite, (e2) => flash(e2.message));
     return;
   }
   const sel = e.target.closest("select[data-sel]");
@@ -2588,7 +2885,7 @@ function reelClick(e) {
     if (!confirm("Remove “" + s.title + "” from your reel?")) return;
     MY = MY.filter((x) => x.id !== s.id);
     renderMyList();
-    api("untrack", { show_id: s.id }).catch((e2) => flash(e2.message));
+    trackSave(api("untrack", { show_id: s.id })).then(cacheWrite, (e2) => flash(e2.message));
   }
 }
 ["my-shows", "vault"].forEach((id) => {
@@ -2599,9 +2896,22 @@ function reelClick(e) {
 /* ---------------- rooms ---------------- */
 let GROUPS = [];
 async function loadRooms() {
-  const j = await api("groups").catch(() => ({ groups: [] }));
-  const gs = j.groups;
-  GROUPS = gs;
+  const j = await api("groups").catch(() => null);
+  if (!j) return;   // keep what's on screen
+  if (JSON.stringify(j.groups) === JSON.stringify(GROUPS)) return;
+  GROUPS = j.groups;
+  renderRooms();
+  cacheWrite();
+}
+/* Back to the rooms list: paint what we have now, refresh behind it. */
+function showRoomsList(droppedId) {
+  if (droppedId) GROUPS = GROUPS.filter((g) => +g.id !== +droppedId);
+  selectTab("rooms");
+  renderRooms();
+  loadRooms();
+}
+function renderRooms() {
+  const gs = GROUPS;
   $("rooms-empty").classList.toggle("hidden", gs.length > 0);
   $("rooms-list").innerHTML = gs.map((g) =>
     '<div class="card" style="cursor:pointer;" data-gid="' + g.id + '" role="button" tabindex="0">' +
@@ -2611,7 +2921,7 @@ async function loadRooms() {
     '<span class="muted">&rarr;</span></div>' +
     (g.posters && g.posters.length
       ? '<div class="room-strip">' + g.posters.map((p) =>
-          '<img src="' + esc(p) + '" alt="" loading="lazy">').join("") + "</div>"
+          '<img src="' + esc(p) + '" alt="" width="34" height="48" loading="lazy" decoding="async">').join("") + "</div>"
       : "") +
     "</div>").join("");
   $("rooms-list").querySelectorAll("[data-gid]").forEach((el) => {
@@ -2749,7 +3059,7 @@ async function openRoom(gid) {
     $("pane-room").classList.remove("hidden");
   } catch (e) {
     flash(e.message);
-    selectTab("rooms"); loadingIn($("rooms-list")); loadRooms();
+    showRoomsList();
   }
 }
 function renderRoom() {
@@ -2767,21 +3077,36 @@ function renderRoom() {
     $("btn-invite-link").onclick = () =>
       copyText(inviteLink(g.code), "Invite link copied — anyone who opens it joins this room.");
   }
+  const isPh = (m) => +m.placeholder === 1;
+  // placeholders are managed by the room creator and whoever added them
+  const managesPh = (m) => isPh(m) && (isCreator || +m.ph_owner === +you);
+  const joined = members.filter((m) => !isPh(m));
   $("room-members").innerHTML = members.map((m) => {
-    const removable = !isDirect && (isCreator || +m.id === +you) && members.length > 0;
-    return '<span class="chip">' + esc(m.name) + (+m.id === +you ? ' <span class="muted small">(you)</span>' : "") +
-      (removable && +m.id !== +you
-        ? ' <button class="x" title="Remove" data-rm="' + m.id + '">&times;</button>' : "") +
+    const removable = !isDirect && +m.id !== +you && (isCreator || managesPh(m));
+    return '<span class="chip' + (isPh(m) ? " ph" : "") + '">' + esc(m.name) +
+      (isPh(m) ? ' <span class="tag">placeholder</span>' : "") +
+      (+m.id === +you ? ' <span class="muted small">(you)</span>' : "") +
+      (managesPh(m) && joined.length
+        ? ' <button class="merge" title="Merge into someone who has joined" aria-label="Merge ' + esc(m.name) +
+          ' into a member" data-merge="' + m.id + '">&#8644;</button>' : "") +
+      (removable ? ' <button class="x" title="Remove" aria-label="Remove ' + esc(m.name) + '" data-rm="' + m.id + '">&times;</button>' : "") +
       "</span>";
   }).join("");
   $("room-members").querySelectorAll("[data-rm]").forEach((b) => {
     b.onclick = async () => {
-      if (!confirm("Remove this person from the room?")) return;
+      const m = members.find((x) => +x.id === +b.dataset.rm);
+      if (!confirm(m && isPh(m)
+        ? "Remove the placeholder “" + m.name + "”? Their tracked progress goes with them."
+        : "Remove this person from the room?")) return;
       await api("group_remove", { group_id: g.id, user_id: +b.dataset.rm }).catch((e) => flash(e.message));
       openRoom(g.id);
     };
   });
+  $("room-members").querySelectorAll("[data-merge]").forEach((b) => {
+    b.onclick = () => openMerge(members.find((x) => +x.id === +b.dataset.merge));
+  });
   $("room-add-row").classList.toggle("hidden", isDirect);
+  $("room-ph-row").classList.toggle("hidden", isDirect);
   $("btn-delete-room").classList.toggle("hidden", !isCreator);
 
   /* programme panel (rooms only) */
@@ -2804,7 +3129,7 @@ function renderRoom() {
       '<option value="' + s.id + '">' + esc(s.title) + "</option>").join("");
     $("sync-target").innerHTML = '<option value="all">Everyone</option>' +
       members.map((m) => '<option value="' + m.id + '">' + esc(m.name) +
-        (+m.id === +you ? " (you)" : "") + "</option>").join("");
+        (+m.id === +you ? " (you)" : "") + (isPh(m) ? " (placeholder)" : "") + "</option>").join("");
     syncPanelFill();
   }
 
@@ -2926,7 +3251,7 @@ function renderRoom() {
     });
   }
 }
-$("btn-back").onclick = () => { selectTab("rooms"); loadingIn($("rooms-list")); loadRooms(); };
+$("btn-back").onclick = () => showRoomsList();
 $("btn-rename").onclick = (e) => {
   const name = prompt("New room name:", CURRENT_ROOM.group.name);
   if (!name) return;
@@ -2946,12 +3271,57 @@ $("btn-room-add").onclick = (e) => {
     } catch (e2) { flash(e2.message); }
   });
 };
+function addPlaceholder() {
+  const name = $("room-ph-name").value.trim();
+  if (!name) { flash("Name the placeholder."); return; }
+  withBusy($("btn-room-ph"), async () => {
+    try {
+      await api("placeholder_add", { group_id: CURRENT_ROOM.group.id, name });
+      $("room-ph-name").value = "";
+      flash(name + " has a seat — set their position with the projectionist.", true);
+      await openRoom(CURRENT_ROOM.group.id);
+    } catch (e2) { flash(e2.message); }
+  });
+}
+$("btn-room-ph").onclick = addPlaceholder;
+$("room-ph-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addPlaceholder(); });
+/* The real person joined: fold the placeholder's progress and seats into them. */
+function openMerge(ph) {
+  if (!ph || !CURRENT_ROOM) return;
+  const gid = CURRENT_ROOM.group.id, you = CURRENT_ROOM.you;
+  const joined = CURRENT_ROOM.members.filter((m) => +m.placeholder !== 1);
+  SYNC = null;
+  $("modal-title").textContent = "Merge placeholder — " + ph.name;
+  $("modal-body").innerHTML =
+    '<p class="small muted" style="margin-top:0;">Who did ' + esc(ph.name) + " turn out to be? Their progress moves to that member " +
+    "(where both tracked a title, the further-along position wins), and that member takes this placeholder&#39;s " +
+    "seat in every room it was in. The placeholder is then removed.</p>" +
+    '<select id="merge-into" aria-label="Member to merge into">' + joined.map((m) =>
+      '<option value="' + m.id + '"' + (m.name.toLowerCase() === ph.name.toLowerCase() ? " selected" : "") + ">" +
+      esc(m.name) + (+m.id === +you ? " (you)" : "") + "</option>").join("") + "</select>" +
+    '<div id="merge-err"></div>';
+  const ap = $("modal-apply");
+  ap.classList.remove("hidden", "apply-back");
+  ap.textContent = "Merge";
+  ap.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      await api("placeholder_merge", { group_id: gid, placeholder_id: +ph.id, user_id: +$("merge-into").value });
+      closeModal();
+      flash(ph.name + " merged.", true);
+      loadMyShows();   // in case it was merged into you
+      await openRoom(gid);
+    } catch (e2) {
+      $("merge-err").innerHTML = '<div class="notice">' + esc(e2.message) + "</div>";
+    }
+  });
+  $("modal-back").classList.remove("hidden");
+}
 $("btn-leave").onclick = (e) => {
   if (!confirm("Leave this room?")) return;
   withBusy(e.currentTarget, async () => {
     try {
       await api("group_remove", { group_id: CURRENT_ROOM.group.id, user_id: CURRENT_ROOM.you });
-      selectTab("rooms"); loadingIn($("rooms-list")); loadRooms();
+      showRoomsList(CURRENT_ROOM.group.id);
     } catch (e2) { flash(e2.message); }
   });
 };
@@ -2960,7 +3330,7 @@ $("btn-delete-room").onclick = (e) => {
   withBusy(e.currentTarget, async () => {
     try {
       await api("group_delete", { group_id: CURRENT_ROOM.group.id });
-      selectTab("rooms"); loadingIn($("rooms-list")); loadRooms();
+      showRoomsList(CURRENT_ROOM.group.id);
     } catch (e2) { flash(e2.message); }
   });
 };
@@ -3092,15 +3462,16 @@ async function plexFlow(link, waitEl) {
         if (r.pending) return;
         clearInterval(PLEX_POLL);
         waitEl.classList.add("hidden");
-        const me = await api("me");
-        ME = me.user;
         if (link) {
+          const me = await api("me");
+          ME = me.user;
           flash("Plex connected as " + (r.plex_username || "your account") + ".", true);
           loadMyShows();   // cards grow their Sync Plex buttons
           selectTab("you");
           refreshYou();
         } else {
-          showMain();
+          ME = { name: r.name };
+          await enterMain();
         }
         done();
       } catch (e) {
@@ -3133,15 +3504,12 @@ async function resumePlex(quiet) {
       if (!quiet) flash("Plex hasn't confirmed that sign-in yet — try once more.");
       return false;
     }
-    const me = await api("me");
-    ME = me.user;
+    ME = r.name ? { name: r.name } : ME;
+    await enterMain();
     if (r.linked) {
       flash("Plex connected as " + (r.plex_username || "your account") + ".", true);
-      showMain();
       selectTab("you");
       refreshYou();
-    } else {
-      showMain();
     }
     return true;
   } catch (e) {
@@ -3282,7 +3650,8 @@ $("btn-del-account").onclick = async () => {
   if (typed === null) return;
   try {
     await api("account_delete", { confirm_name: typed });
-    ME = null; CURRENT_ROOM = null; MY = [];
+    cacheClear();
+    ME = null; CURRENT_ROOM = null; MY = []; GROUPS = [];
     flash("Your seat has been cleared. Goodbye.", true);
     showAuth();
   } catch (e) { flash(e.message); }
@@ -3418,3 +3787,16 @@ boot();
 </script>
 </body>
 </html>
+<?php
+$watchsync_page = ob_get_clean();
+$watchsync_etag = '"ws-' . md5($watchsync_page) . '"';
+header('Cache-Control: private, no-cache');
+header_remove('Pragma');
+header_remove('Expires');
+header('ETag: ' . $watchsync_etag);
+if (str_replace('W/', '', trim($_SERVER['HTTP_IF_NONE_MATCH'] ?? '')) === $watchsync_etag) {
+    http_response_code(304);
+} else {
+    echo $watchsync_page;
+}
+?>
