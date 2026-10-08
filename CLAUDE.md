@@ -5,29 +5,36 @@ a TV show / anime / movie so a group can stay spoiler-safe and in sync, with
 optional Plex integration that reads each member's own watch history.
 
 Live at `https://nighthawk.club/?watchsync=1`, installed as a WordPress **Code
-Snippets** snippet. Owner: Jonathon (also the primary tester — this project has
+Snippets** snippet (moving to the WordPress plugin build, `dist/watchsync.zip`). Owner: Jonathon (also the primary tester — this project has
 no staging environment).
 
 ---
 
 ## 1. The golden rule
 
-**`watchsync.php` is the only file you edit. `dist/watchsync-snippet.php` is
+**`watchsync.php` is the only file you edit. Everything in `dist/` is
 generated — never touch it by hand.**
 
 ```bash
-python3 build.py          # regenerate dist/ + lint both builds
+python3 build.py          # regenerate dist/ + lint all builds
 python3 build.py --check  # fail if dist/ is stale (use in CI / before commit)
 ```
 
-Two builds exist because the app ships two ways:
+Three builds exist because the app ships three ways:
 
-| | `watchsync.php` | `dist/watchsync-snippet.php` |
-|---|---|---|
-| Install | drop on any PHP host as `index.php` | paste into Code Snippets |
-| URL | `nighthawk.club/sync/` | `nighthawk.club/?watchsync=1` |
-| Database | `watchsync.sqlite` beside the file | `wp-content/uploads/watchsync.sqlite` |
-| Status | kept working, not currently deployed | **what's actually running** |
+| | `watchsync.php` | `dist/watchsync-snippet.php` | `dist/watchsync/` (+ `.zip`) |
+|---|---|---|---|
+| Install | drop on any PHP host as `index.php` | paste into Code Snippets | upload as a WordPress plugin |
+| URL | `nighthawk.club/sync/` | `nighthawk.club/?watchsync=1` | `nighthawk.club/?watchsync=1` |
+| Database | `watchsync.sqlite` beside the file | `wp-content/uploads/watchsync.sqlite` (web-reachable!) | random private folder in uploads, `.htaccess` deny |
+| Status | kept working, not deployed | **what's running now** | replacement for the snippet |
+
+The plugin is the snippet transform plus a header and WordPress glue
+(`PLUGIN_GLUE` in `build.py`): Settings → WatchSync for the TMDB key (option
+`watchsync_tmdb_key`), and `watchsync_db_file()`, which moves an existing
+snippet database into the private folder on first run. Bump `PLUGIN_VERSION`
+in `build.py` for each plugin release. `dist/watchsync.zip` is gitignored —
+attach it to a GitHub release instead.
 
 `build.py` applies exactly three substitutions (bootstrap wrapper, the XHR URL
 that must retain `?watchsync=1`, header docs) plus a trailing `exit; });`. If an
@@ -281,7 +288,9 @@ aesthetic assumed — ask before any significant restyle.
 
 1. Edit `watchsync.php`.
 2. `python3 build.py` — confirm "all checks passed".
-3. Give the user `dist/watchsync-snippet.php`. They replace the snippet body in
+3. Plugin: give the user `dist/watchsync.zip` (Plugins → Add New → Upload,
+   which replaces the installed version). Snippet: give the user
+   `dist/watchsync-snippet.php`. They replace the snippet body in
    WordPress → Snippets, **omitting the opening `<?php` line**, set to "Run
    snippet everywhere", and save.
 4. Schema migrations apply themselves on the next page load.

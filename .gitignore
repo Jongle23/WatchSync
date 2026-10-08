@@ -17,3 +17,6 @@ Thumbs.db
 # python
 __pycache__/
 *.pyc
+
+# built plugin zip — attach to a GitHub release instead
+dist/watchsync.zip

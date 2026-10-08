@@ -29,7 +29,19 @@ no dependencies — PHP + SQLite + vanilla JS in one file.
 
 ## Install
 
-### WordPress (Code Snippets) — current deployment
+### WordPress plugin — recommended
+
+1. Run `python3 build.py` (or download `watchsync.zip` from a release).
+2. If the Code Snippets version is installed, **deactivate that snippet first**.
+3. WordPress → Plugins → Add New → Upload Plugin → `dist/watchsync.zip` → Activate.
+4. Visit `https://yoursite.com/?watchsync=1`. Optional TMDB key: Settings → WatchSync.
+
+The database lives in a randomly named folder under `wp-content/uploads` with
+web access denied. On activation, an existing Code Snippets database
+(`wp-content/uploads/watchsync.sqlite`) is moved there, so all accounts, rooms
+and progress carry over.
+
+### WordPress (Code Snippets)
 
 1. Open `dist/watchsync-snippet.php`.
 2. Copy everything **except the opening `<?php` line**.
@@ -37,7 +49,8 @@ no dependencies — PHP + SQLite + vanilla JS in one file.
    activate.
 4. Visit `https://yoursite.com/?watchsync=1`.
 
-Database lands at `wp-content/uploads/watchsync.sqlite`.
+Database lands at `wp-content/uploads/watchsync.sqlite`, which is inside the
+public uploads folder. Block it from the web (or use the plugin instead).
 
 ### Standalone PHP host
 
@@ -64,7 +77,7 @@ Plex features additionally need the web host to be able to reach the Plex server
 Edit `watchsync.php` only — the snippet build is generated:
 
 ```bash
-python3 build.py          # regenerate dist/ and lint both builds
+python3 build.py          # regenerate dist/ (snippet, plugin, zip) and lint
 python3 build.py --check  # fail if dist/ is stale
 ```
 
