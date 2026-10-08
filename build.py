@@ -4,7 +4,7 @@ Generate the WordPress builds from watchsync.php (the standalone source
 of truth):
 
     dist/watchsync-snippet.php   Code Snippets build
-    dist/watchsync/              WordPress plugin folder
+    dist/watchsync/              WordPress plugin folder (+ readme.txt, LICENSE.md)
     dist/watchsync.zip           that folder, ready for Plugins > Add New > Upload
 
     python3 build.py           # build
@@ -46,6 +46,8 @@ OUT = ROOT / "dist" / "watchsync-snippet.php"
 PLUGIN_DIR = ROOT / "dist" / "watchsync"
 PLUGIN_OUT = PLUGIN_DIR / "watchsync.php"
 PLUGIN_README = PLUGIN_DIR / "readme.txt"
+PLUGIN_LICENSE = PLUGIN_DIR / "LICENSE.md"
+LICENSE = ROOT / "LICENSE.md"
 PLUGIN_ZIP = ROOT / "dist" / "watchsync.zip"
 
 PLUGIN_VERSION = "1.0.0"   # bump on every plugin release
@@ -118,6 +120,7 @@ PLUGIN_GLUE = f"""<?php
  * Requires PHP:      8.0
  * Author:            Jongle
  * Author URI:        https://jongle.me
+ * License:           WatchSync Source Available License
  * Text Domain:       watchsync
  */
 
@@ -215,6 +218,7 @@ Requires at least: 6.0
 Tested up to: 6.8
 Requires PHP: 8.0
 Stable tag: {PLUGIN_VERSION}
+License: WatchSync Source Available License
 
 Keep the whole room on the same episode. Group watch-progress tracking for TV, anime and movies, with optional Plex sync.
 
@@ -276,7 +280,7 @@ def transform_plugin(src: str) -> str:
 def write_zip() -> None:
     """Fixed timestamps so the zip is byte-identical for identical input."""
     with zipfile.ZipFile(PLUGIN_ZIP, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in (PLUGIN_OUT, PLUGIN_README):
+        for f in (PLUGIN_OUT, PLUGIN_README, PLUGIN_LICENSE):
             info = zipfile.ZipInfo(f"watchsync/{f.name}", date_time=(2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
@@ -325,6 +329,7 @@ def main() -> None:
         OUT: transform(src),
         PLUGIN_OUT: transform_plugin(src),
         PLUGIN_README: PLUGIN_README_TXT,
+        PLUGIN_LICENSE: LICENSE.read_text(encoding="utf-8"),
     }
 
     if check_only:

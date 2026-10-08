@@ -5,7 +5,7 @@ a TV show / anime / movie so a group can stay spoiler-safe and in sync, with
 optional Plex integration that reads each member's own watch history.
 
 Live at `https://nighthawk.club/?watchsync=1`, installed as a WordPress **Code
-Snippets** snippet (moving to the WordPress plugin build, `dist/watchsync.zip`). Owner: Jonathon (also the primary tester — this project has
+Snippets** snippet (moving to the WordPress plugin build, `dist/watchsync.zip`). Owner: Jongle (also the primary tester — this project has
 no staging environment).
 
 ---
@@ -105,15 +105,15 @@ number — they drift.
 
 | Banner | Holds |
 |---|---|
-| `BOOTSTRAP` | config constants, session setup, `db()` + full schema/migrations, JSON helpers (`jout`/`jerr`), `uid()`, `member_of()` |
-| `SHOW SEARCH (PROXIED)` | TVmaze / Jikan / TMDB / iTunes search + `fetch_show_meta`, `upsert_show` |
-| `PERSISTENT SIGN-IN` | `remember_issue` / `remember_forget` / `remember_restore` |
+| `BOOTSTRAP` | config constants, session setup, `watchsync_db()` + full schema/migrations, JSON helpers (`watchsync_jout`/`watchsync_jerr`), `watchsync_uid()`, `watchsync_member_of()` |
+| `SHOW SEARCH (PROXIED)` | TVmaze / Jikan / TMDB / iTunes search + `watchsync_fetch_show_meta`, `watchsync_upsert_show` |
+| `PERSISTENT SIGN-IN` | `watchsync_remember_issue` / `watchsync_remember_forget` / `watchsync_remember_restore` |
 | `PLEX` | everything Plex — see §6 |
-| `API` | one `switch ($api)` with ~45 endpoints; each `case` ends in `jout()` |
+| `API` | one `switch ($api)` with ~45 endpoints; each `case` ends in `watchsync_jout()` |
 | `FRONT-END (SPA)` | `<head>` + meta, inline CSS, HTML panes, inline JS |
 
 **Request flow:** every request hits the same file. `?api=<action>` → JSON API
-(and `remember_restore()` runs first, rebuilding the session from the login
+(and `watchsync_remember_restore()` runs first, rebuilding the session from the login
 cookie). No `?api=` → the SPA HTML. The front end is vanilla JS, no build step,
 no framework, no dependencies.
 
@@ -158,18 +158,18 @@ non-obvious findings, all of which cost real time:
 account token that works against plex.tv but returns **401 from the media
 server** for anyone who isn't the server's owner (the user is a *shared* user on
 someone else's server). The server wants the per-server `accessToken` from the
-resources list. `plex_connect()` collects candidates — v2 `accessToken`, then
+resources list. `watchsync_plex_connect()` collects candidates — v2 `accessToken`, then
 the **older `plex.tv/api/resources` v1 XML endpoint** (which carries
 `accessToken` when v2 omits it, as it did here), then the account token — and
 probes each until one is accepted. Caches the winner in `users.plex_server_token`.
 
 **`/identity` requires no token.** Do not use it to prove authentication — that
 mistake made the app report "server reachable ✓" while every real call 401'd.
-`plex_probe()` tests reachability with `/identity` and *authentication* with `/`,
+`watchsync_plex_probe()` tests reachability with `/identity` and *authentication* with `/`,
 and judges by **HTTP status code**, not by whether the body parses.
 
-**Plex may answer XML even when you ask for JSON.** `plex_http()` parses JSON
-first, then falls back to `plex_xml_to_array()`. That fallback **must** verify
+**Plex may answer XML even when you ask for JSON.** `watchsync_plex_http()` parses JSON
+first, then falls back to `watchsync_plex_xml_to_array()`. That fallback **must** verify
 the root element is `MediaContainer` — an early version happily parsed a 401
 HTML error page as valid data, producing phantom successes.
 
@@ -177,8 +177,8 @@ HTML error page as valid data, producing phantom successes.
 is often absent; derive the show id from the `grandparentKey` path
 (`/library/metadata/(\d+)`). Storing an episode id as a show's `plex_key` makes
 `allLeaves` return nothing, which surfaces as "no watched episodes yet" on a show
-you're three seasons into. `plex_show_key()` climbs episode→show, and
-`plex_positions_healed()` detects the bad-key signature, repairs the stored key
+you're three seasons into. `watchsync_plex_show_key()` climbs episode→show, and
+`watchsync_plex_positions_healed()` detects the bad-key signature, repairs the stored key
 in place, and continues — so existing damage self-heals on next sync.
 
 **Server addresses must be tested, not assumed.** The resources list returns LAN,
@@ -206,7 +206,7 @@ chain and prints HTTP status + body snippet per step, including whether the
 token in play is account-scoped or server-scoped. **Use it before theorising** —
 it's what finally located the 401.
 
-**Automation is forward-only.** `plex_autosync_for()` never moves anyone
+**Automation is forward-only.** `watchsync_plex_autosync_for()` never moves anyone
 backwards; only the manual sync modal can, and it warns in red first. This is
 deliberate: the group watches together, so Plex history is routinely *behind*
 everyone's real position. Don't "fix" this.
@@ -249,6 +249,9 @@ aesthetic assumed — ask before any significant restyle.
 - **Escape all interpolated text** with `esc()`. Server output is JSON-only and
   never echoes user input into HTML.
 - **All SQL uses prepared statements.** No exceptions — keep it that way.
+- **Every PHP function is prefixed `watchsync_`.** The WordPress builds declare
+  them globally inside the `init` hook, so a generic name (`db`, `body`, `uid`)
+  would fatal-error on a site where another plugin already defines it.
 - **Caching is deliberate**: Plex history 15 min server-side (`plex_cache`, with
   a `force` flag for Refresh); login posters in `localStorage` for instant paint,
   refreshed in the background and re-drawn only if changed.

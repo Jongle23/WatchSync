@@ -83,3 +83,17 @@ python3 build.py --check  # fail if dist/ is stale
 
 See [CLAUDE.md](CLAUDE.md) for architecture, the Plex integration's many
 gotchas, and conventions before making changes.
+
+## License
+
+**WatchSync Source Available License**
+
+Free for personal, non-commercial use. You may view, fork and self-host this
+project for personal use provided you retain attribution.
+
+Commercial use, resale, incorporation into a paid product or service, or use as
+a managed/hosted service requires a written license from the author.
+
+© 2026 Jongle — All commercial rights reserved. See [LICENSE.md](LICENSE.md).
+
+For licensing enquiries: contact via [jongle.me](https://jongle.me)

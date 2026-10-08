@@ -14,6 +14,8 @@
  *
  * OPTIONAL: paste a free TMDB API key below for best movie results.
  * Get one at https://www.themoviedb.org/settings/api
+ *
+ * (c) 2026 Jongle - WatchSync Source Available License, see LICENSE.md
  */
 define('TMDB_API_KEY', '');           // optional
 define('DB_FILE', __DIR__ . '/watchsync.sqlite');
@@ -27,7 +29,7 @@ session_set_cookie_params([
 ]);
 session_start();
 
-function db(): PDO {
+function watchsync_db(): PDO {
     static $pdo = null;
     if ($pdo) return $pdo;
     $pdo = new PDO('sqlite:' . DB_FILE);
@@ -110,40 +112,40 @@ function db(): PDO {
     return $pdo;
 }
 
-function jout($data, int $status = 200): void {
+function watchsync_jout($data, int $status = 200): void {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode($data);
     exit;
 }
-function jerr(string $msg, int $status = 400): void { jout(['error' => $msg], $status); }
-function body(): array {
+function watchsync_jerr(string $msg, int $status = 400): void { watchsync_jout(['error' => $msg], $status); }
+function watchsync_body(): array {
     $raw = file_get_contents('php://input');
     $d = json_decode($raw ?: '[]', true);
     return is_array($d) ? $d : [];
 }
-function uid(): int {
-    if (empty($_SESSION['uid'])) jerr('Sign in first.', 401);
+function watchsync_uid(): int {
+    if (empty($_SESSION['uid'])) watchsync_jerr('Sign in first.', 401);
     return (int)$_SESSION['uid'];
 }
-function member_of(int $gid, int $u): bool {
-    $s = db()->prepare('SELECT 1 FROM members WHERE group_id=? AND user_id=?');
+function watchsync_member_of(int $gid, int $u): bool {
+    $s = watchsync_db()->prepare('SELECT 1 FROM members WHERE group_id=? AND user_id=?');
     $s->execute([$gid, $u]);
     return (bool)$s->fetchColumn();
 }
-function invite_code(): string {
+function watchsync_invite_code(): string {
     $chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
     do {
         $c = '';
         for ($i = 0; $i < 6; $i++) $c .= $chars[random_int(0, strlen($chars) - 1)];
-        $s = db()->prepare('SELECT 1 FROM groups_ WHERE code=?');
+        $s = watchsync_db()->prepare('SELECT 1 FROM groups_ WHERE code=?');
         $s->execute([$c]);
     } while ($s->fetchColumn());
     return $c;
 }
 
 /* HTTP GET with timeout; tries streams, falls back to cURL. */
-function http_get(string $url): ?string {
+function watchsync_http_get(string $url): ?string {
     $ctx = stream_context_create(['http' => ['timeout' => 8, 'header' => "User-Agent: NighthawkWatchSync/1.0\r\n"]]);
     $out = @file_get_contents($url, false, $ctx);
     if ($out !== false) return $out;
@@ -161,10 +163,10 @@ function http_get(string $url): ?string {
 }
 
 /* Fetch real season/episode structure; returns JSON string like {"1":13,"2":10} or null. */
-function fetch_seasons(string $source, string $source_id, ?int $total_eps): ?string {
+function watchsync_fetch_seasons(string $source, string $source_id, ?int $total_eps): ?string {
     $map = [];
     if ($source === 'tvmaze') {
-        $j = http_get('https://api.tvmaze.com/shows/' . rawurlencode($source_id) . '/episodes');
+        $j = watchsync_http_get('https://api.tvmaze.com/shows/' . rawurlencode($source_id) . '/episodes');
         $d = $j ? json_decode($j, true) : null;
         if (is_array($d)) foreach ($d as $ep) {
             $se = (int)($ep['season'] ?? 0); $no = (int)($ep['number'] ?? 0);
@@ -173,12 +175,12 @@ function fetch_seasons(string $source, string $source_id, ?int $total_eps): ?str
     } elseif ($source === 'jikan') {
         if ($total_eps) $map[1] = $total_eps;
         else {
-            $j = http_get('https://api.jikan.moe/v4/anime/' . rawurlencode($source_id));
+            $j = watchsync_http_get('https://api.jikan.moe/v4/anime/' . rawurlencode($source_id));
             $d = $j ? json_decode($j, true) : null;
             if (!empty($d['data']['episodes'])) $map[1] = (int)$d['data']['episodes'];
         }
     } elseif ($source === 'tmdb-tv' && TMDB_API_KEY !== '') {
-        $j = http_get('https://api.themoviedb.org/3/tv/' . rawurlencode($source_id)
+        $j = watchsync_http_get('https://api.themoviedb.org/3/tv/' . rawurlencode($source_id)
             . '?api_key=' . rawurlencode(TMDB_API_KEY));
         $d = $j ? json_decode($j, true) : null;
         if (!empty($d['seasons']) && is_array($d['seasons'])) foreach ($d['seasons'] as $s) {
@@ -192,21 +194,21 @@ function fetch_seasons(string $source, string $source_id, ?int $total_eps): ?str
 }
 
 /* Structure + airing status from the external source. */
-function fetch_show_meta(string $source, string $source_id, ?int $total_eps): array {
+function watchsync_fetch_show_meta(string $source, string $source_id, ?int $total_eps): array {
     $seasons = null; $airing = null;
     if ($source === 'tvmaze') {
-        $j = http_get('https://api.tvmaze.com/shows/' . rawurlencode($source_id));
+        $j = watchsync_http_get('https://api.tvmaze.com/shows/' . rawurlencode($source_id));
         $d = $j ? json_decode($j, true) : null;
         if (is_array($d) && isset($d['status'])) $airing = $d['status'] === 'Running' ? 1 : 0;
-        $seasons = fetch_seasons($source, $source_id, $total_eps);
+        $seasons = watchsync_fetch_seasons($source, $source_id, $total_eps);
     } elseif ($source === 'jikan') {
-        $j = http_get('https://api.jikan.moe/v4/anime/' . rawurlencode($source_id));
+        $j = watchsync_http_get('https://api.jikan.moe/v4/anime/' . rawurlencode($source_id));
         $d = $j ? json_decode($j, true) : null;
         if (isset($d['data']['airing'])) $airing = !empty($d['data']['airing']) ? 1 : 0;
         $eps = $total_eps ?: (int)($d['data']['episodes'] ?? 0);
         if ($eps > 0) $seasons = json_encode((object)[1 => $eps]);
     } elseif ($source === 'tmdb-tv' && TMDB_API_KEY !== '') {
-        $j = http_get('https://api.themoviedb.org/3/tv/' . rawurlencode($source_id)
+        $j = watchsync_http_get('https://api.themoviedb.org/3/tv/' . rawurlencode($source_id)
             . '?api_key=' . rawurlencode(TMDB_API_KEY));
         $d = $j ? json_decode($j, true) : null;
         if (is_array($d)) {
@@ -219,19 +221,19 @@ function fetch_show_meta(string $source, string $source_id, ?int $total_eps): ar
             if ($map) { ksort($map); $seasons = json_encode((object)$map); }
         }
     } else {
-        $seasons = fetch_seasons($source, $source_id, $total_eps);
+        $seasons = watchsync_fetch_seasons($source, $source_id, $total_eps);
     }
     return ['seasons' => $seasons, 'airing' => $airing];
 }
 /* Insert a show if new (fetching its season structure + airing status); return its id. */
-function upsert_show(array $sh): int {
-    $d = db();
+function watchsync_upsert_show(array $sh): int {
+    $d = watchsync_db();
     $tot = isset($sh['total_eps']) && $sh['total_eps'] !== '' ? (int)$sh['total_eps'] : null;
     $s = $d->prepare('SELECT id, seasons, airing, kind FROM shows WHERE source=? AND source_id=?');
     $s->execute([$sh['source'], $sh['source_id']]);
     if ($row = $s->fetch(PDO::FETCH_ASSOC)) {
         if (($row['seasons'] === null || $row['airing'] === null) && $row['kind'] !== 'movie') {   // heal older rows
-            $meta = fetch_show_meta($sh['source'], (string)$sh['source_id'], $tot);
+            $meta = watchsync_fetch_show_meta($sh['source'], (string)$sh['source_id'], $tot);
             $sets = []; $vals = [];
             if ($row['seasons'] === null && $meta['seasons'] !== null) { $sets[] = 'seasons=?'; $vals[] = $meta['seasons']; }
             if ($row['airing'] === null && $meta['airing'] !== null) { $sets[] = 'airing=?'; $vals[] = $meta['airing']; }
@@ -243,7 +245,7 @@ function upsert_show(array $sh): int {
         return (int)$row['id'];
     }
     $meta = $sh['kind'] === 'movie' ? ['seasons' => null, 'airing' => null]
-          : fetch_show_meta($sh['source'], (string)$sh['source_id'], $tot);
+          : watchsync_fetch_show_meta($sh['source'], (string)$sh['source_id'], $tot);
     $sea = $meta['seasons'];
     if ($tot === null && $sea) $tot = array_sum(json_decode($sea, true));
     $s = $d->prepare('INSERT INTO shows (source, source_id, kind, title, image, year, total_eps, seasons, airing)
@@ -255,8 +257,8 @@ function upsert_show(array $sh): int {
 
 /* ======================= SHOW SEARCH (PROXIED) ===================== */
 
-function search_tvmaze(string $q): array {
-    $j = http_get('https://api.tvmaze.com/search/shows?q=' . rawurlencode($q));
+function watchsync_search_tvmaze(string $q): array {
+    $j = watchsync_http_get('https://api.tvmaze.com/search/shows?q=' . rawurlencode($q));
     $d = $j ? json_decode($j, true) : null;
     if (!is_array($d)) return [];
     $out = [];
@@ -273,8 +275,8 @@ function search_tvmaze(string $q): array {
     }
     return $out;
 }
-function search_jikan(string $q): array {
-    $j = http_get('https://api.jikan.moe/v4/anime?q=' . rawurlencode($q) . '&limit=10&sfw=true');
+function watchsync_search_jikan(string $q): array {
+    $j = watchsync_http_get('https://api.jikan.moe/v4/anime?q=' . rawurlencode($q) . '&limit=10&sfw=true');
     $d = $j ? json_decode($j, true) : null;
     if (empty($d['data']) || !is_array($d['data'])) return [];
     $out = [];
@@ -290,9 +292,9 @@ function search_jikan(string $q): array {
     }
     return $out;
 }
-function search_tmdb(string $q, string $type): array {  // $type: 'movie' | 'tv'
+function watchsync_search_tmdb(string $q, string $type): array {  // $type: 'movie' | 'tv'
     if (TMDB_API_KEY === '') return [];
-    $j = http_get('https://api.themoviedb.org/3/search/' . $type
+    $j = watchsync_http_get('https://api.themoviedb.org/3/search/' . $type
         . '?api_key=' . rawurlencode(TMDB_API_KEY) . '&query=' . rawurlencode($q));
     $d = $j ? json_decode($j, true) : null;
     if (empty($d['results']) || !is_array($d['results'])) return [];
@@ -309,8 +311,8 @@ function search_tmdb(string $q, string $type): array {  // $type: 'movie' | 'tv'
     }
     return $out;
 }
-function search_itunes(string $q): array {
-    $j = http_get('https://itunes.apple.com/search?media=movie&limit=10&term=' . rawurlencode($q));
+function watchsync_search_itunes(string $q): array {
+    $j = watchsync_http_get('https://itunes.apple.com/search?media=movie&limit=10&term=' . rawurlencode($q));
     $d = $j ? json_decode($j, true) : null;
     if (empty($d['results']) || !is_array($d['results'])) return [];
     $out = [];
@@ -326,21 +328,21 @@ function search_itunes(string $q): array {
     }
     return $out;
 }
-function do_search(string $q, string $kind): array {
+function watchsync_do_search(string $q, string $kind): array {
     $q = trim($q);
     if ($q === '') return [];
     switch ($kind) {
         case 'anime':
-            $r = search_jikan($q);
-            if (!$r) $r = search_tvmaze($q);          // backup
+            $r = watchsync_search_jikan($q);
+            if (!$r) $r = watchsync_search_tvmaze($q);          // backup
             return $r;
         case 'movie':
-            $r = search_tmdb($q, 'movie');
-            if (!$r) $r = search_itunes($q);          // keyless backup
+            $r = watchsync_search_tmdb($q, 'movie');
+            if (!$r) $r = watchsync_search_itunes($q);          // keyless backup
             return $r;
         default: // tv
-            $r = search_tvmaze($q);
-            if (!$r) $r = search_tmdb($q, 'tv');      // backup (needs key)
+            $r = watchsync_search_tvmaze($q);
+            if (!$r) $r = watchsync_search_tmdb($q, 'tv');      // backup (needs key)
             return $r;
     }
 }
@@ -350,9 +352,9 @@ function do_search(string $q, string $kind): array {
 define('REMEMBER_DAYS', 90);
 define('REMEMBER_COOKIE', 'nh_watchsync');
 
-function remember_issue(int $userId): void {
+function watchsync_remember_issue(int $userId): void {
     $raw = bin2hex(random_bytes(32));
-    db()->prepare('INSERT INTO auth_tokens (token, user_id, last_used) VALUES (?, ?, CURRENT_TIMESTAMP)')
+    watchsync_db()->prepare('INSERT INTO auth_tokens (token, user_id, last_used) VALUES (?, ?, CURRENT_TIMESTAMP)')
         ->execute([hash('sha256', $raw), $userId]);
     setcookie(REMEMBER_COOKIE, $raw, [
         'expires' => time() + REMEMBER_DAYS * 86400, 'path' => '/',
@@ -360,9 +362,9 @@ function remember_issue(int $userId): void {
     ]);
     $_COOKIE[REMEMBER_COOKIE] = $raw;
 }
-function remember_forget(): void {
+function watchsync_remember_forget(): void {
     if (!empty($_COOKIE[REMEMBER_COOKIE])) {
-        db()->prepare('DELETE FROM auth_tokens WHERE token=?')
+        watchsync_db()->prepare('DELETE FROM auth_tokens WHERE token=?')
             ->execute([hash('sha256', (string)$_COOKIE[REMEMBER_COOKIE])]);
     }
     setcookie(REMEMBER_COOKIE, '', [
@@ -372,30 +374,30 @@ function remember_forget(): void {
     unset($_COOKIE[REMEMBER_COOKIE]);
 }
 /* Rebuild the session from the long-lived cookie when PHP's session has expired. */
-function remember_restore(): void {
+function watchsync_remember_restore(): void {
     if (!empty($_SESSION['uid']) || empty($_COOKIE[REMEMBER_COOKIE])) return;
     $hash = hash('sha256', (string)$_COOKIE[REMEMBER_COOKIE]);
-    $s = db()->prepare('SELECT t.user_id, u.name FROM auth_tokens t JOIN users u ON u.id=t.user_id
+    $s = watchsync_db()->prepare('SELECT t.user_id, u.name FROM auth_tokens t JOIN users u ON u.id=t.user_id
                         WHERE t.token=? AND t.created > datetime("now", ?)');
     $s->execute([$hash, '-' . REMEMBER_DAYS . ' days']);
     $row = $s->fetch(PDO::FETCH_ASSOC);
     if (!$row) return;
     $_SESSION['uid'] = (int)$row['user_id'];
     $_SESSION['name'] = $row['name'];
-    db()->prepare('UPDATE auth_tokens SET last_used=CURRENT_TIMESTAMP WHERE token=?')->execute([$hash]);
+    watchsync_db()->prepare('UPDATE auth_tokens SET last_used=CURRENT_TIMESTAMP WHERE token=?')->execute([$hash]);
 }
 
 /* ============================ PLEX ================================ */
 
-function user_row(int $id): ?array {
-    $s = db()->prepare('SELECT * FROM users WHERE id=?');
+function watchsync_user_row(int $id): ?array {
+    $s = watchsync_db()->prepare('SELECT * FROM users WHERE id=?');
     $s->execute([$id]);
     $u = $s->fetch(PDO::FETCH_ASSOC);
     return $u ?: null;
 }
-function plex_cid(): string {
+function watchsync_plex_cid(): string {
     if (!empty($_SESSION['plex_cid'])) return $_SESSION['plex_cid'];
-    $d = db();
+    $d = watchsync_db();
     $cid = $d->query("SELECT v FROM meta WHERE k='plex_cid'")->fetchColumn();
     if (!$cid) {
         $cid = bin2hex(random_bytes(12));
@@ -405,22 +407,22 @@ function plex_cid(): string {
     $_SESSION['plex_cid'] = $cid;
     return $cid;
 }
-function plex_headers(?string $token): array {
+function watchsync_plex_headers(?string $token): array {
     $h = [
         'Accept: application/json',
         'X-Plex-Product: Nighthawk Watch Sync',
         'X-Plex-Version: 1.0',
-        'X-Plex-Client-Identifier: ' . plex_cid(),
+        'X-Plex-Client-Identifier: ' . watchsync_plex_cid(),
         'X-Plex-Platform: Web',
         'X-Plex-Device: Nighthawk',
     ];
     if ($token) $h[] = 'X-Plex-Token: ' . $token;
     return $h;
 }
-function plex_http_raw(string $url, string $method = 'GET', ?string $token = null, int $timeout = 10): array {
+function watchsync_plex_http_raw(string $url, string $method = 'GET', ?string $token = null, int $timeout = 10): array {
     // token goes in BOTH header and query — some proxies strip custom headers
     if ($token) $url .= (strpos($url, '?') !== false ? '&' : '?') . 'X-Plex-Token=' . rawurlencode($token);
-    $headers = plex_headers($token);
+    $headers = watchsync_plex_headers($token);
     $status = 0;
     $ctx = stream_context_create(['http' => [
         'method' => $method, 'timeout' => $timeout, 'ignore_errors' => true,
@@ -443,7 +445,7 @@ function plex_http_raw(string $url, string $method = 'GET', ?string $token = nul
     }
     return [$status, $out === false || $out === null ? '' : (string)$out];
 }
-function plex_xml_to_array(string $s): ?array {
+function watchsync_plex_xml_to_array(string $s): ?array {
     if (strpos(ltrim($s), '<') !== 0) return null;
     $xml = @simplexml_load_string($s);
     if (!$xml || $xml->getName() !== 'MediaContainer') return null;   // never mistake an HTML error page for data
@@ -458,15 +460,15 @@ function plex_xml_to_array(string $s): ?array {
     $attrs['Metadata'] = $meta;
     return ['MediaContainer' => $attrs];
 }
-function plex_http(string $url, string $method = 'GET', ?string $token = null, int $timeout = 10): ?array {
-    [$st, $body] = plex_http_raw($url, $method, $token, $timeout);
+function watchsync_plex_http(string $url, string $method = 'GET', ?string $token = null, int $timeout = 10): ?array {
+    [$st, $body] = watchsync_plex_http_raw($url, $method, $token, $timeout);
     if ($st >= 400 || $body === '') return null;   // 401/403/404 are failures, whatever the body says
     $d = json_decode($body, true);
     if (is_array($d)) return $d;
-    return plex_xml_to_array($body);   // older/proxied servers answer XML regardless of Accept
+    return watchsync_plex_xml_to_array($body);   // older/proxied servers answer XML regardless of Accept
 }
-function plex_login_or_create(array $acct): array {
-    $d = db();
+function watchsync_plex_login_or_create(array $acct): array {
+    $d = watchsync_db();
     $pid = (string)$acct['id'];
     $s = $d->prepare('SELECT * FROM users WHERE plex_id=?');
     $s->execute([$pid]);
@@ -489,19 +491,19 @@ function plex_login_or_create(array $acct): array {
     $d->prepare('INSERT INTO users (name, pass, plex_id, plex_token, plex_username) VALUES (?,?,?,?,?)')
       ->execute([$name, password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
                  $pid, $acct['token'], $acct['username']]);
-    return user_row((int)$d->lastInsertId());
+    return watchsync_user_row((int)$d->lastInsertId());
 }
-function plex_probe(string $uri, string $token): string {   // 'ok' | 'denied' | 'unreachable'
-    [$st] = plex_http_raw($uri . '/identity', 'GET', null, 6);
+function watchsync_plex_probe(string $uri, string $token): string {   // 'ok' | 'denied' | 'unreachable'
+    [$st] = watchsync_plex_http_raw($uri . '/identity', 'GET', null, 6);
     if ($st === 0) return 'unreachable';
-    [$st2] = plex_http_raw($uri . '/', 'GET', $token, 6);   // root requires auth, unlike /identity
+    [$st2] = watchsync_plex_http_raw($uri . '/', 'GET', $token, 6);   // root requires auth, unlike /identity
     return ($st2 >= 200 && $st2 < 300) ? 'ok' : 'denied';
 }
 /* The older v1 resources endpoint reliably carries per-server accessToken attributes
    that v2 sometimes omits. Match the server by its machine/client identifier. */
-function plex_v1_access_token(array $user, string $machine): ?string {
+function watchsync_plex_v1_access_token(array $user, string $machine): ?string {
     if ($machine === '') return null;
-    [$st, $body] = plex_http_raw('https://plex.tv/api/resources?includeHttps=1', 'GET', $user['plex_token'], 8);
+    [$st, $body] = watchsync_plex_http_raw('https://plex.tv/api/resources?includeHttps=1', 'GET', $user['plex_token'], 8);
     if ($st < 200 || $st >= 300 || strpos(ltrim($body), '<') !== 0) return null;
     $xml = @simplexml_load_string($body);
     if (!$xml) return null;
@@ -517,22 +519,22 @@ function plex_v1_access_token(array $user, string $machine): ?string {
    Shared (non-owner) accounts need the per-server accessToken from the resources
    list — their plain account token gets 401 from the server.
    Returns [uri|null, serverToken|null, error|null]. */
-function plex_connect(array $user): array {
+function watchsync_plex_connect(array $user): array {
     if (empty($user['plex_token'])) return [null, null, 'Plex is not connected.'];
     $cached = (string)($user['plex_server_uri'] ?? '');
     $ctok = (string)($user['plex_server_token'] ?? '');
     if ($ctok === '') $ctok = (string)$user['plex_token'];
-    if ($cached !== '' && plex_probe($cached, $ctok) === 'ok') {
+    if ($cached !== '' && watchsync_plex_probe($cached, $ctok) === 'ok') {
         if (empty($user['plex_machine_id'])) {
-            $ident = plex_http($cached . '/identity', 'GET', null, 6);
+            $ident = watchsync_plex_http($cached . '/identity', 'GET', null, 6);
             $mach = (string)($ident['MediaContainer']['machineIdentifier'] ?? '');
-            if ($mach !== '') db()->prepare('UPDATE users SET plex_machine_id=? WHERE id=?')
+            if ($mach !== '') watchsync_db()->prepare('UPDATE users SET plex_machine_id=? WHERE id=?')
                 ->execute([$mach, (int)$user['id']]);
         }
         return [$cached, $ctok, null];
     }
     // cache miss, unreachable, or rotated access token — re-resolve from plex.tv
-    $d = plex_http('https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1', 'GET', $user['plex_token']);
+    $d = watchsync_plex_http('https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1', 'GET', $user['plex_token']);
     if (!is_array($d)) return [null, null, 'Could not reach plex.tv with your token — try disconnecting and reconnecting Plex.'];
     $tried = 0; $foundServer = false; $denied = false;
     foreach ($d as $res) {
@@ -540,7 +542,7 @@ function plex_connect(array $user): array {
         $foundServer = true;
         $tokens = [];
         if (!empty($res['accessToken'])) $tokens[] = (string)$res['accessToken'];
-        $v1 = plex_v1_access_token($user, (string)($res['clientIdentifier'] ?? ''));
+        $v1 = watchsync_plex_v1_access_token($user, (string)($res['clientIdentifier'] ?? ''));
         if ($v1 !== null && !in_array($v1, $tokens, true)) $tokens[] = $v1;
         if (!in_array((string)$user['plex_token'], $tokens, true)) $tokens[] = (string)$user['plex_token'];
         $remote = []; $local = []; $relay = [];
@@ -554,13 +556,13 @@ function plex_connect(array $user): array {
             $tried++;
             $reachable = false;
             foreach ($tokens as $tk) {
-                $probe = plex_probe($uri, $tk);
+                $probe = watchsync_plex_probe($uri, $tk);
                 if ($probe === 'unreachable') break;   // no point trying other tokens on a dead address
                 $reachable = true;
                 if ($probe === 'ok') {
-                    $ident = plex_http($uri . '/identity', 'GET', null, 6);
+                    $ident = watchsync_plex_http($uri . '/identity', 'GET', null, 6);
                     $mach = (string)($ident['MediaContainer']['machineIdentifier'] ?? '');
-                    db()->prepare('UPDATE users SET plex_server_uri=?, plex_server_token=?, plex_machine_id=? WHERE id=?')
+                    watchsync_db()->prepare('UPDATE users SET plex_server_uri=?, plex_server_token=?, plex_machine_id=? WHERE id=?')
                         ->execute([$uri, $tk, $mach !== '' ? $mach : null, (int)$user['id']]);
                     return [$uri, $tk, null];
                 }
@@ -573,15 +575,15 @@ function plex_connect(array $user): array {
     return [null, null, 'Found your Plex server but this website could not reach any of its ' . $tried
         . ' addresses. Check that Remote Access is enabled in the server settings.'];
 }
-function plex_candidates(array $user, string $uri, string $q, string $kind): array {
+function watchsync_plex_candidates(array $user, string $uri, string $q, string $kind): array {
     if ($q === '') return [];
     $type = $kind === 'movie' ? 1 : 2;
     $want = $kind === 'movie' ? 'movie' : 'show';
     $items = [];
-    $d = plex_http($uri . '/library/all?title=' . rawurlencode($q) . '&type=' . $type, 'GET', $user['plex_token']);
+    $d = watchsync_plex_http($uri . '/library/all?title=' . rawurlencode($q) . '&type=' . $type, 'GET', $user['plex_token']);
     foreach ($d['MediaContainer']['Metadata'] ?? [] as $m) $items[] = $m;
     if (!$items) {
-        $d = plex_http($uri . '/search?query=' . rawurlencode($q), 'GET', $user['plex_token']);
+        $d = watchsync_plex_http($uri . '/search?query=' . rawurlencode($q), 'GET', $user['plex_token']);
         foreach ($d['MediaContainer']['Metadata'] ?? [] as $m)
             if (($m['type'] ?? '') === $want) $items[] = $m;
     }
@@ -593,11 +595,11 @@ function plex_candidates(array $user, string $uri, string $q, string $kind): arr
     }
     return array_values($out);
 }
-function plex_find_show(array $user, string $uri, array $show): array {
+function watchsync_plex_find_show(array $user, string $uri, array $show): array {
     $title = (string)$show['title'];
-    $cands = plex_candidates($user, $uri, $title, $show['kind']);
+    $cands = watchsync_plex_candidates($user, $uri, $title, $show['kind']);
     if (!$cands && strpos($title, ':') !== false) {   // "Monarch: Legacy of Monsters" -> "Monarch"
-        $cands = plex_candidates($user, $uri, trim(explode(':', $title, 2)[0]), $show['kind']);
+        $cands = watchsync_plex_candidates($user, $uri, trim(explode(':', $title, 2)[0]), $show['kind']);
     }
     $cands = array_slice($cands, 0, 8);
     $match = null;
@@ -610,8 +612,8 @@ function plex_find_show(array $user, string $uri, array $show): array {
     if ($match === null && count($cands) === 1) $match = $cands[0]['ratingKey'];
     return ['match' => $match, 'candidates' => $cands];
 }
-function plex_show_positions(array $user, string $uri, string $rk, int $curS, int $curE): ?array {
-    $d = plex_http($uri . '/library/metadata/' . rawurlencode($rk) . '/allLeaves', 'GET', $user['plex_token']);
+function watchsync_plex_show_positions(array $user, string $uri, string $rk, int $curS, int $curE): ?array {
+    $d = watchsync_plex_http($uri . '/library/metadata/' . rawurlencode($rk) . '/allLeaves', 'GET', $user['plex_token']);
     if (!isset($d['MediaContainer'])) return null;
     $far = null; $curTitle = null; $map = [];
     foreach ($d['MediaContainer']['Metadata'] ?? [] as $e) {
@@ -626,8 +628,8 @@ function plex_show_positions(array $user, string $uri, string $rk, int $curS, in
     return ['far' => $far, 'current_title' => $curTitle, 'seasons' => $map];
 }
 /* If the key points at an episode or season, climb to the show it belongs to. */
-function plex_show_key(array $user, string $uri, string $key): string {
-    $d = plex_http($uri . '/library/metadata/' . rawurlencode($key), 'GET', $user['plex_token'], 8);
+function watchsync_plex_show_key(array $user, string $uri, string $key): string {
+    $d = watchsync_plex_http($uri . '/library/metadata/' . rawurlencode($key), 'GET', $user['plex_token'], 8);
     $m = $d['MediaContainer']['Metadata'][0] ?? null;
     if (!$m) return $key;
     $type = $m['type'] ?? '';
@@ -642,12 +644,12 @@ function plex_show_key(array $user, string $uri, string $key): string {
 }
 /* Fetch positions; if the stored key yields nothing, try correcting it to the show key.
    Returns [key, positions]; calls $onFix(newKey) when it repaired a stale key. */
-function plex_positions_healed(array $user, string $uri, string $key, int $curS, int $curE, ?callable $onFix = null): array {
-    $pos = plex_show_positions($user, $uri, $key, $curS, $curE);
+function watchsync_plex_positions_healed(array $user, string $uri, string $key, int $curS, int $curE, ?callable $onFix = null): array {
+    $pos = watchsync_plex_show_positions($user, $uri, $key, $curS, $curE);
     if ($pos === null || (empty($pos['far']) && empty($pos['seasons']))) {
-        $fixed = plex_show_key($user, $uri, $key);
+        $fixed = watchsync_plex_show_key($user, $uri, $key);
         if ($fixed !== $key) {
-            $p2 = plex_show_positions($user, $uri, $fixed, $curS, $curE);
+            $p2 = watchsync_plex_show_positions($user, $uri, $fixed, $curS, $curE);
             if ($p2 !== null && (!empty($p2['far']) || !empty($p2['seasons']))) {
                 if ($onFix) $onFix($fixed);
                 return [$fixed, $p2];
@@ -657,7 +659,7 @@ function plex_positions_healed(array $user, string $uri, string $key, int $curS,
     return [$key, $pos];
 }
 /* Merge Plex's structure into what we already know (keep the larger episode count per season). */
-function merge_seasons(?string $existingJson, array $plexMap): array {
+function watchsync_merge_seasons(?string $existingJson, array $plexMap): array {
     $ex = $existingJson ? (json_decode($existingJson, true) ?: []) : [];
     foreach ($plexMap as $se => $n) {
         $se = (string)(int)$se;
@@ -666,22 +668,22 @@ function merge_seasons(?string $existingJson, array $plexMap): array {
     uksort($ex, function ($a, $b) { return (int)$a <=> (int)$b; });
     return $ex;
 }
-function save_seasons(int $showId, array $map): void {
+function watchsync_save_seasons(int $showId, array $map): void {
     if (!$map) return;
-    db()->prepare('UPDATE shows SET seasons=?, total_eps=? WHERE id=?')
+    watchsync_db()->prepare('UPDATE shows SET seasons=?, total_eps=? WHERE id=?')
         ->execute([json_encode((object)$map), array_sum($map), $showId]);
 }
-function plex_movie_watched(array $user, string $uri, string $rk): ?array {
-    $d = plex_http($uri . '/library/metadata/' . rawurlencode($rk), 'GET', $user['plex_token']);
+function watchsync_plex_movie_watched(array $user, string $uri, string $rk): ?array {
+    $d = watchsync_plex_http($uri . '/library/metadata/' . rawurlencode($rk), 'GET', $user['plex_token']);
     $m = $d['MediaContainer']['Metadata'][0] ?? null;
     if (!$m) return null;
     return ['watched' => !empty($m['viewCount']) ? 1 : 0, 'title' => $m['title'] ?? ''];
 }
-function plex_autosync_for(int $uid): int {
-    $d = db();
-    $user = user_row($uid);
+function watchsync_plex_autosync_for(int $uid): int {
+    $d = watchsync_db();
+    $user = watchsync_user_row($uid);
     if (!$user || empty($user['plex_token'])) return 0;
-    [$uri, $stoken, $perr] = plex_connect($user);
+    [$uri, $stoken, $perr] = watchsync_plex_connect($user);
     if (!$uri) return 0;
     $user['plex_token'] = $stoken;   // PMS calls below use the server-scoped token
     $s = $d->prepare('SELECT p.*, s.kind, s.seasons FROM progress p JOIN shows s ON s.id=p.show_id
@@ -690,7 +692,7 @@ function plex_autosync_for(int $uid): int {
     $n = 0;
     foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $p) {
         if ($p['kind'] === 'movie') {
-            $m = plex_movie_watched($user, $uri, $p['plex_key']);
+            $m = watchsync_plex_movie_watched($user, $uri, $p['plex_key']);
             if ($m && !empty($m['watched']) && empty($p['watched'])) {
                 $d->prepare('UPDATE progress SET watched=1, last_plex_sync=CURRENT_TIMESTAMP,
                              updated=CURRENT_TIMESTAMP WHERE user_id=? AND show_id=?')
@@ -699,13 +701,13 @@ function plex_autosync_for(int $uid): int {
             }
             continue;
         }
-        [$hk, $pos] = plex_positions_healed($user, $uri, (string)$p['plex_key'], 0, 0,
+        [$hk, $pos] = watchsync_plex_positions_healed($user, $uri, (string)$p['plex_key'], 0, 0,
             function ($fixed) use ($d, $uid, $p) {
                 $d->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
                   ->execute([$fixed, $uid, (int)$p['show_id']]);
             });
         if ($pos && !empty($pos['seasons'])) {
-            save_seasons((int)$p['show_id'], merge_seasons($p['seasons'] ?? null, $pos['seasons']));
+            watchsync_save_seasons((int)$p['show_id'], watchsync_merge_seasons($p['seasons'] ?? null, $pos['seasons']));
         }
         $far = $pos['far'] ?? null;
         if (!$far) continue;
@@ -720,14 +722,14 @@ function plex_autosync_for(int $uid): int {
     }
     return $n;
 }
-function plex_sweep_if_due(): void {
-    $d = db();
+function watchsync_plex_sweep_if_due(): void {
+    $d = watchsync_db();
     $last = $d->query("SELECT v FROM meta WHERE k='last_sweep'")->fetchColumn();
     if ($last && strtotime($last) > time() - 86400) return;
     $d->exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('last_sweep', datetime('now'))");
     $u = $d->query('SELECT DISTINCT user_id FROM progress WHERE plex_auto=1');
     foreach ($u->fetchAll(PDO::FETCH_COLUMN) as $uid) {
-        try { plex_autosync_for((int)$uid); } catch (Throwable $e) { /* one bad account never blocks the rest */ }
+        try { watchsync_plex_autosync_for((int)$uid); } catch (Throwable $e) { /* one bad account never blocks the rest */ }
     }
 }
 
@@ -735,80 +737,80 @@ function plex_sweep_if_due(): void {
 
 $api = $_GET['api'] ?? null;
 if ($api !== null) {
-    $in = body();
-    remember_restore();
+    $in = watchsync_body();
+    watchsync_remember_restore();
     switch ($api) {
 
     case 'register': {
         $name = trim($in['name'] ?? '');
         $pass = (string)($in['pass'] ?? '');
-        if (!preg_match('/^[\w .\-]{2,24}$/u', $name)) jerr('Name: 2–24 letters, numbers, spaces.');
-        if (strlen($pass) < 4) jerr('Password needs at least 4 characters.');
+        if (!preg_match('/^[\w .\-]{2,24}$/u', $name)) watchsync_jerr('Name: 2–24 letters, numbers, spaces.');
+        if (strlen($pass) < 4) watchsync_jerr('Password needs at least 4 characters.');
         try {
-            $s = db()->prepare('INSERT INTO users (name, pass) VALUES (?, ?)');
+            $s = watchsync_db()->prepare('INSERT INTO users (name, pass) VALUES (?, ?)');
             $s->execute([$name, password_hash($pass, PASSWORD_DEFAULT)]);
-        } catch (PDOException $e) { jerr('That name is taken.'); }
+        } catch (PDOException $e) { watchsync_jerr('That name is taken.'); }
         session_regenerate_id(true);
-        $_SESSION['uid'] = (int)db()->lastInsertId();
+        $_SESSION['uid'] = (int)watchsync_db()->lastInsertId();
         $_SESSION['name'] = $name;
-        remember_issue((int)$_SESSION['uid']);
-        jout(['ok' => true, 'name' => $name]);
+        watchsync_remember_issue((int)$_SESSION['uid']);
+        watchsync_jout(['ok' => true, 'name' => $name]);
     }
 
     case 'login': {
-        $s = db()->prepare('SELECT * FROM users WHERE name=?');
+        $s = watchsync_db()->prepare('SELECT * FROM users WHERE name=?');
         $s->execute([trim($in['name'] ?? '')]);
         $u = $s->fetch(PDO::FETCH_ASSOC);
-        if (!$u || !password_verify((string)($in['pass'] ?? ''), $u['pass'])) jerr('Wrong name or password.', 401);
+        if (!$u || !password_verify((string)($in['pass'] ?? ''), $u['pass'])) watchsync_jerr('Wrong name or password.', 401);
         session_regenerate_id(true);
         $_SESSION['uid'] = (int)$u['id'];
         $_SESSION['name'] = $u['name'];
-        remember_issue((int)$u['id']);
-        jout(['ok' => true, 'name' => $u['name']]);
+        watchsync_remember_issue((int)$u['id']);
+        watchsync_jout(['ok' => true, 'name' => $u['name']]);
     }
 
-    case 'logout': { remember_forget(); session_destroy(); jout(['ok' => true]); }
+    case 'logout': { watchsync_remember_forget(); session_destroy(); watchsync_jout(['ok' => true]); }
 
     case 'login_posters': {   // public: recent poster art for the box-office backdrop
-        $s = db()->query('SELECT s.image FROM shows s JOIN progress p ON p.show_id = s.id
+        $s = watchsync_db()->query('SELECT s.image FROM shows s JOIN progress p ON p.show_id = s.id
                           WHERE s.image IS NOT NULL
                           GROUP BY s.id ORDER BY MAX(p.updated) DESC LIMIT 14');
-        jout(['posters' => array_column($s->fetchAll(PDO::FETCH_ASSOC), 'image')]);
+        watchsync_jout(['posters' => array_column($s->fetchAll(PDO::FETCH_ASSOC), 'image')]);
     }
 
     case 'user_search': {
-        $u = uid();
+        $u = watchsync_uid();
         $q = trim($in['q'] ?? '');
         if ($q === '') {
-            $s = db()->prepare('SELECT id, name FROM users WHERE id != ? ORDER BY name COLLATE NOCASE LIMIT 50');
+            $s = watchsync_db()->prepare('SELECT id, name FROM users WHERE id != ? ORDER BY name COLLATE NOCASE LIMIT 50');
             $s->execute([$u]);
         } else {
-            $s = db()->prepare("SELECT id, name FROM users WHERE id != ? AND name LIKE ? ESCAPE '!'"
+            $s = watchsync_db()->prepare("SELECT id, name FROM users WHERE id != ? AND name LIKE ? ESCAPE '!'"
                 . " ORDER BY name COLLATE NOCASE LIMIT 20");
             $s->execute([$u, '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $q) . '%']);
         }
-        jout(['users' => $s->fetchAll(PDO::FETCH_ASSOC)]);
+        watchsync_jout(['users' => $s->fetchAll(PDO::FETCH_ASSOC)]);
     }
 
     case 'me': {
         $pend = !empty($_SESSION['plex_pin'])
              && (time() - (int)($_SESSION['plex_pin_at'] ?? 0)) < 1800;
-        if (empty($_SESSION['uid'])) jout(['user' => null, 'plex_pending' => $pend]);
-        $u = user_row((int)$_SESSION['uid']);
-        if (!$u) { session_destroy(); jout(['user' => null]); }
-        jout(['user' => ['id' => (int)$u['id'], 'name' => $u['name'],
+        if (empty($_SESSION['uid'])) watchsync_jout(['user' => null, 'plex_pending' => $pend]);
+        $u = watchsync_user_row((int)$_SESSION['uid']);
+        if (!$u) { session_destroy(); watchsync_jout(['user' => null]); }
+        watchsync_jout(['user' => ['id' => (int)$u['id'], 'name' => $u['name'],
                          'plex' => ['connected' => !empty($u['plex_token']),
                                     'username' => $u['plex_username'] ?: null,
                                     'machine' => $u['plex_machine_id'] ?: null]]]);
     }
 
     case 'plex_pin_start': {   // public — begins the Plex sign-in / link flow
-        $d = plex_http('https://plex.tv/api/v2/pins?strong=true', 'POST');
-        if (empty($d['id']) || empty($d['code'])) jerr('Could not reach Plex — try again in a moment.', 502);
+        $d = watchsync_plex_http('https://plex.tv/api/v2/pins?strong=true', 'POST');
+        if (empty($d['id']) || empty($d['code'])) watchsync_jerr('Could not reach Plex — try again in a moment.', 502);
         $_SESSION['plex_pin'] = (int)$d['id'];
         $_SESSION['plex_pin_link'] = !empty($in['link']) ? 1 : 0;
         $_SESSION['plex_pin_at'] = time();
-        $auth = 'https://app.plex.tv/auth#?clientID=' . rawurlencode(plex_cid())
+        $auth = 'https://app.plex.tv/auth#?clientID=' . rawurlencode(watchsync_plex_cid())
               . '&code=' . rawurlencode($d['code'])
               . '&context%5Bdevice%5D%5Bproduct%5D=' . rawurlencode('Nighthawk Watch Sync');
         // forwardUrl brings the SAME tab back here — in-app browsers (Discord, etc.)
@@ -817,81 +819,81 @@ if ($api !== null) {
         if ($fwd !== '' && preg_match('~^https?://~', $fwd)) {
             $auth .= '&forwardUrl=' . rawurlencode($fwd);
         }
-        jout(['pin_id' => (int)$d['id'], 'auth_url' => $auth]);
+        watchsync_jout(['pin_id' => (int)$d['id'], 'auth_url' => $auth]);
     }
 
     case 'plex_pin_resume': {   // finish a same-tab sign-in after Plex forwards back
         $pid = (int)($_SESSION['plex_pin'] ?? 0);
-        if (!$pid || (time() - (int)($_SESSION['plex_pin_at'] ?? 0)) > 1800) jerr('That sign-in expired — try again.', 400);
+        if (!$pid || (time() - (int)($_SESSION['plex_pin_at'] ?? 0)) > 1800) watchsync_jerr('That sign-in expired — try again.', 400);
         $in['link'] = !empty($_SESSION['plex_pin_link']);
-        $d = plex_http('https://plex.tv/api/v2/pins/' . $pid, 'GET');
-        if (!is_array($d)) jerr('Could not reach Plex — try again.', 502);
+        $d = watchsync_plex_http('https://plex.tv/api/v2/pins/' . $pid, 'GET');
+        if (!is_array($d)) watchsync_jerr('Could not reach Plex — try again.', 502);
         // keep the pin alive until it actually succeeds, so a retry can finish it
-        if (empty($d['authToken'])) jout(['pending' => true]);
+        if (empty($d['authToken'])) watchsync_jout(['pending' => true]);
         $_SESSION['plex_pin'] = 0;
         $token = $d['authToken'];
-        $acct = plex_http('https://plex.tv/api/v2/user', 'GET', $token);
-        if (empty($acct['id'])) jerr('Plex sign-in failed — try again.', 502);
+        $acct = watchsync_plex_http('https://plex.tv/api/v2/user', 'GET', $token);
+        if (empty($acct['id'])) watchsync_jerr('Plex sign-in failed — try again.', 502);
         if (!empty($in['link']) && !empty($_SESSION['uid'])) {
-            $s = db()->prepare('SELECT id FROM users WHERE plex_id=? AND id != ?');
+            $s = watchsync_db()->prepare('SELECT id FROM users WHERE plex_id=? AND id != ?');
             $s->execute([(string)$acct['id'], (int)$_SESSION['uid']]);
-            if ($s->fetchColumn()) jerr('That Plex account is already linked to another member.');
-            db()->prepare('UPDATE users SET plex_id=?, plex_token=?, plex_username=?, plex_server_uri=NULL, plex_server_token=NULL, plex_machine_id=NULL WHERE id=?')
+            if ($s->fetchColumn()) watchsync_jerr('That Plex account is already linked to another member.');
+            watchsync_db()->prepare('UPDATE users SET plex_id=?, plex_token=?, plex_username=?, plex_server_uri=NULL, plex_server_token=NULL, plex_machine_id=NULL WHERE id=?')
                 ->execute([(string)$acct['id'], $token, (string)($acct['username'] ?? ''), (int)$_SESSION['uid']]);
-            jout(['ok' => true, 'linked' => true, 'plex_username' => $acct['username'] ?? '']);
+            watchsync_jout(['ok' => true, 'linked' => true, 'plex_username' => $acct['username'] ?? '']);
         }
-        $u = plex_login_or_create(['id' => $acct['id'], 'username' => (string)($acct['username'] ?? ''), 'token' => $token]);
+        $u = watchsync_plex_login_or_create(['id' => $acct['id'], 'username' => (string)($acct['username'] ?? ''), 'token' => $token]);
         session_regenerate_id(true);
         $_SESSION['uid'] = (int)$u['id'];
         $_SESSION['name'] = $u['name'];
-        remember_issue((int)$u['id']);
-        jout(['ok' => true, 'name' => $u['name']]);
+        watchsync_remember_issue((int)$u['id']);
+        watchsync_jout(['ok' => true, 'name' => $u['name']]);
     }
 
     case 'plex_pin_check': {   // public — poll until approved; signs in or links
         $pid = (int)($in['pin_id'] ?? 0);
-        $d = plex_http('https://plex.tv/api/v2/pins/' . $pid, 'GET');
-        if (!is_array($d)) jerr('Could not reach Plex — try again.', 502);
-        if (empty($d['authToken'])) jout(['pending' => true]);
+        $d = watchsync_plex_http('https://plex.tv/api/v2/pins/' . $pid, 'GET');
+        if (!is_array($d)) watchsync_jerr('Could not reach Plex — try again.', 502);
+        if (empty($d['authToken'])) watchsync_jout(['pending' => true]);
         $token = $d['authToken'];
-        $acct = plex_http('https://plex.tv/api/v2/user', 'GET', $token);
-        if (empty($acct['id'])) jerr('Plex sign-in failed — try again.', 502);
+        $acct = watchsync_plex_http('https://plex.tv/api/v2/user', 'GET', $token);
+        if (empty($acct['id'])) watchsync_jerr('Plex sign-in failed — try again.', 502);
         if (!empty($in['link']) && !empty($_SESSION['uid'])) {
-            $s = db()->prepare('SELECT id FROM users WHERE plex_id=? AND id != ?');
+            $s = watchsync_db()->prepare('SELECT id FROM users WHERE plex_id=? AND id != ?');
             $s->execute([(string)$acct['id'], (int)$_SESSION['uid']]);
-            if ($s->fetchColumn()) jerr('That Plex account is already linked to another member.');
-            db()->prepare('UPDATE users SET plex_id=?, plex_token=?, plex_username=?, plex_server_uri=NULL, plex_server_token=NULL, plex_machine_id=NULL WHERE id=?')
+            if ($s->fetchColumn()) watchsync_jerr('That Plex account is already linked to another member.');
+            watchsync_db()->prepare('UPDATE users SET plex_id=?, plex_token=?, plex_username=?, plex_server_uri=NULL, plex_server_token=NULL, plex_machine_id=NULL WHERE id=?')
                 ->execute([(string)$acct['id'], $token, (string)($acct['username'] ?? ''), (int)$_SESSION['uid']]);
-            jout(['ok' => true, 'linked' => true, 'plex_username' => $acct['username'] ?? '']);
+            watchsync_jout(['ok' => true, 'linked' => true, 'plex_username' => $acct['username'] ?? '']);
         }
-        $u = plex_login_or_create(['id' => $acct['id'], 'username' => (string)($acct['username'] ?? ''), 'token' => $token]);
+        $u = watchsync_plex_login_or_create(['id' => $acct['id'], 'username' => (string)($acct['username'] ?? ''), 'token' => $token]);
         session_regenerate_id(true);
         $_SESSION['uid'] = (int)$u['id'];
         $_SESSION['name'] = $u['name'];
-        remember_issue((int)$u['id']);
-        jout(['ok' => true, 'name' => $u['name']]);
+        watchsync_remember_issue((int)$u['id']);
+        watchsync_jout(['ok' => true, 'name' => $u['name']]);
     }
 
     case 'plex_disconnect': {
-        $u = uid();
-        db()->prepare('UPDATE users SET plex_id=NULL, plex_token=NULL, plex_username=NULL, plex_server_uri=NULL, plex_server_token=NULL, plex_machine_id=NULL WHERE id=?')
+        $u = watchsync_uid();
+        watchsync_db()->prepare('UPDATE users SET plex_id=NULL, plex_token=NULL, plex_username=NULL, plex_server_uri=NULL, plex_server_token=NULL, plex_machine_id=NULL WHERE id=?')
             ->execute([$u]);
-        db()->prepare('UPDATE progress SET plex_auto=0 WHERE user_id=?')->execute([$u]);
-        jout(['ok' => true]);
+        watchsync_db()->prepare('UPDATE progress SET plex_auto=0 WHERE user_id=?')->execute([$u]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'plex_debug': {   // step-by-step connectivity report
-        $u = uid();
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jerr('Connect Plex first.');
+        $u = watchsync_uid();
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jerr('Connect Plex first.');
         $steps = [];
-        $r = plex_http_raw('https://plex.tv/api/v2/user', 'GET', $user['plex_token'], 8);
+        $r = watchsync_plex_http_raw('https://plex.tv/api/v2/user', 'GET', $user['plex_token'], 8);
         $steps[] = ['step' => 'plex.tv account check', 'status' => $r[0], 'body' => mb_substr($r[1], 0, 160)];
-        $rr = plex_http('https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1', 'GET', $user['plex_token']);
+        $rr = watchsync_plex_http('https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1', 'GET', $user['plex_token']);
         if (is_array($rr)) {
             foreach ($rr as $res) {
                 if (strpos((string)($res['provides'] ?? ''), 'server') === false) continue;
-                $v1 = plex_v1_access_token($user, (string)($res['clientIdentifier'] ?? ''));
+                $v1 = watchsync_plex_v1_access_token($user, (string)($res['clientIdentifier'] ?? ''));
                 $steps[] = ['step' => 'resource: ' . ($res['name'] ?? '?'), 'status' => 200,
                             'body' => 'owned=' . (!empty($res['owned']) ? 'yes' : 'NO')
                                 . ' · v2 accessToken ' . (!empty($res['accessToken']) ? 'present' : 'MISSING')
@@ -900,48 +902,48 @@ if ($api !== null) {
         } else {
             $steps[] = ['step' => 'resources list', 'status' => 0, 'body' => 'could not read plex.tv resources'];
         }
-        [$uri, $stoken, $perr] = plex_connect($user);
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
         $steps[] = ['step' => 'server address', 'status' => $uri ? 200 : 0, 'body' => $uri ?: (string)$perr];
         $steps[] = ['step' => 'token type', 'status' => $uri ? 200 : 0,
                     'body' => $stoken && $stoken !== $user['plex_token'] ? 'server-scoped access token' : 'account token'];
         if ($uri) {
             foreach (['/identity', '/', '/library/sections',
                       '/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Size=5'] as $ep) {
-                $r = plex_http_raw($uri . $ep, 'GET', $stoken, 8);
+                $r = watchsync_plex_http_raw($uri . $ep, 'GET', $stoken, 8);
                 $steps[] = ['step' => $ep, 'status' => $r[0],
                             'body' => mb_substr(preg_replace('/\s+/', ' ', $r[1]), 0, 160)];
             }
         }
-        jout(['steps' => $steps]);
+        watchsync_jout(['steps' => $steps]);
     }
 
     case 'plex_status': {   // linked? and can we actually reach the server?
-        $u = uid();
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jout(['connected' => false]);
-        [$uri, $stoken, $perr] = plex_connect($user);
-        jout(['connected' => true, 'username' => $user['plex_username'] ?: null,
+        $u = watchsync_uid();
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jout(['connected' => false]);
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
+        watchsync_jout(['connected' => true, 'username' => $user['plex_username'] ?: null,
               'server_ok' => $uri !== null, 'error' => $perr]);
     }
 
     case 'plex_history': {   // recent watch history — cached 15 min to spare the server
-        $u = uid();
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jerr('Connect Plex first.');
+        $u = watchsync_uid();
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jerr('Connect Plex first.');
         if (empty($in['force'])) {
-            $c = db()->prepare('SELECT history, fetched FROM plex_cache WHERE user_id=?');
+            $c = watchsync_db()->prepare('SELECT history, fetched FROM plex_cache WHERE user_id=?');
             $c->execute([$u]);
             if ($row = $c->fetch(PDO::FETCH_ASSOC)) {
                 if (!empty($row['fetched']) && strtotime($row['fetched'] . ' UTC') > time() - 900 && !empty($row['history'])) {
-                    jout(['history' => json_decode($row['history'], true) ?: [], 'cached' => true]);
+                    watchsync_jout(['history' => json_decode($row['history'], true) ?: [], 'cached' => true]);
                 }
             }
         }
-        [$uri, $stoken, $perr] = plex_connect($user);
-        if (!$uri) jerr($perr, 502);
-        $d = plex_http($uri . '/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Size=30',
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
+        if (!$uri) watchsync_jerr($perr, 502);
+        $d = watchsync_plex_http($uri . '/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Size=30',
                        'GET', $stoken);
-        if (!isset($d['MediaContainer'])) jerr('Reached your Plex server but the history query failed — your token may lack access.', 502);
+        if (!isset($d['MediaContainer'])) watchsync_jerr('Reached your Plex server but the history query failed — your token may lack access.', 502);
         $rows = [];
         foreach ($d['MediaContainer']['Metadata'] ?? [] as $m) {
             $rows[] = ['type' => $m['type'] ?? '',
@@ -957,139 +959,139 @@ if ($api !== null) {
                        })($m),
                        'viewedAt' => isset($m['viewedAt']) ? (int)$m['viewedAt'] : null];
         }
-        db()->prepare("INSERT OR REPLACE INTO plex_cache (user_id, history, fetched) VALUES (?, ?, datetime('now'))")
+        watchsync_db()->prepare("INSERT OR REPLACE INTO plex_cache (user_id, history, fetched) VALUES (?, ?, datetime('now'))")
             ->execute([$u, json_encode($rows)]);
-        jout(['history' => $rows, 'cached' => false]);
+        watchsync_jout(['history' => $rows, 'cached' => false]);
     }
 
     case 'plex_history_track': {   // track a title straight off your watch history
-        $u = uid();
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jerr('Connect Plex first.');
-        [$uri, $stoken, $perr] = plex_connect($user);
-        if (!$uri) jerr($perr, 502);
+        $u = watchsync_uid();
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jerr('Connect Plex first.');
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
+        if (!$uri) watchsync_jerr($perr, 502);
         $user['plex_token'] = $stoken;
         $key = trim((string)($in['key'] ?? ''));
         $title = trim((string)($in['title'] ?? ''));
         $kind = ($in['kind'] ?? '') === 'movie' ? 'movie' : 'tv';
-        if ($key === '' || $title === '') jerr('Missing show info.');
-        if ($kind !== 'movie') $key = plex_show_key($user, $uri, $key);   // never store an episode's id as the show
+        if ($key === '' || $title === '') watchsync_jerr('Missing show info.');
+        if ($kind !== 'movie') $key = watchsync_plex_show_key($user, $uri, $key);   // never store an episode's id as the show
         // try external sources first so the card gets a poster; fall back to a Plex-sourced entry
         $sh = null;
-        foreach (do_search($title, $kind) as $cand) {
+        foreach (watchsync_do_search($title, $kind) as $cand) {
             if (mb_strtolower($cand['title']) === mb_strtolower($title)) { $sh = $cand; break; }
         }
-        if ($sh) { $sh['kind'] = $kind; $sid = upsert_show($sh); }
+        if ($sh) { $sh['kind'] = $kind; $sid = watchsync_upsert_show($sh); }
         else {
-            $sid = upsert_show(['source' => 'plex', 'source_id' => $key, 'kind' => $kind,
+            $sid = watchsync_upsert_show(['source' => 'plex', 'source_id' => $key, 'kind' => $kind,
                                 'title' => $title, 'image' => null, 'year' => null]);
         }
-        db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)')->execute([$u, $sid]);
+        watchsync_db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)')->execute([$u, $sid]);
         if ($kind === 'movie') {
-            db()->prepare('UPDATE progress SET watched=1, plex_key=?, last_plex_sync=CURRENT_TIMESTAMP,
+            watchsync_db()->prepare('UPDATE progress SET watched=1, plex_key=?, last_plex_sync=CURRENT_TIMESTAMP,
                            updated=CURRENT_TIMESTAMP WHERE user_id=? AND show_id=?')
                 ->execute([$key, $u, $sid]);
         } else {
-            $pos = plex_show_positions($user, $uri, $key, 0, 0);
-            $cur = db()->prepare('SELECT seasons FROM shows WHERE id=?');
+            $pos = watchsync_plex_show_positions($user, $uri, $key, 0, 0);
+            $cur = watchsync_db()->prepare('SELECT seasons FROM shows WHERE id=?');
             $cur->execute([$sid]);
             $curSeasons = $cur->fetchColumn() ?: null;
-            if ($pos && !empty($pos['seasons'])) save_seasons($sid, merge_seasons($curSeasons, $pos['seasons']));
+            if ($pos && !empty($pos['seasons'])) watchsync_save_seasons($sid, watchsync_merge_seasons($curSeasons, $pos['seasons']));
             $far = $pos['far'] ?? null;
             if ($far) {
-                db()->prepare('UPDATE progress SET season=?, episode=?, plex_key=?, last_plex_sync=CURRENT_TIMESTAMP,
+                watchsync_db()->prepare('UPDATE progress SET season=?, episode=?, plex_key=?, last_plex_sync=CURRENT_TIMESTAMP,
                                updated=CURRENT_TIMESTAMP WHERE user_id=? AND show_id=?')
                     ->execute([$far['season'], $far['episode'], $key, $u, $sid]);
             } else {
-                db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
+                watchsync_db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
                     ->execute([$key, $u, $sid]);
             }
         }
-        jout(['ok' => true, 'show_id' => $sid]);
+        watchsync_jout(['ok' => true, 'show_id' => $sid]);
     }
 
     case 'plex_search': {   // manual library search for the match picker
-        $u = uid();
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jerr('Connect Plex first — see the You tab.');
-        [$uri, $stoken, $perr] = plex_connect($user);
-        if (!$uri) jerr($perr, 502);
+        $u = watchsync_uid();
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jerr('Connect Plex first — see the You tab.');
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
+        if (!$uri) watchsync_jerr($perr, 502);
         $user['plex_token'] = $stoken;   // downstream PMS calls use the server-scoped token
         $kind = in_array(($in['kind'] ?? ''), ['tv', 'anime', 'movie'], true) ? $in['kind'] : 'tv';
-        jout(['candidates' => array_slice(
-            plex_candidates($user, $uri, trim((string)($in['q'] ?? '')), $kind), 0, 10)]);
+        watchsync_jout(['candidates' => array_slice(
+            watchsync_plex_candidates($user, $uri, trim((string)($in['q'] ?? '')), $kind), 0, 10)]);
     }
 
     case 'plex_sync_preview': {
-        $u = uid();
+        $u = watchsync_uid();
         $sid = (int)($in['show_id'] ?? 0);
-        $s = db()->prepare('SELECT p.*, s.kind, s.title, s.seasons FROM progress p JOIN shows s ON s.id=p.show_id
+        $s = watchsync_db()->prepare('SELECT p.*, s.kind, s.title, s.seasons FROM progress p JOIN shows s ON s.id=p.show_id
                             WHERE p.user_id=? AND p.show_id=?');
         $s->execute([$u, $sid]);
         $p = $s->fetch(PDO::FETCH_ASSOC);
-        if (!$p) jerr('Not on your reel.');
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jerr('Connect Plex first — see the You tab.');
-        [$uri, $stoken, $perr] = plex_connect($user);
-        if (!$uri) jerr($perr, 502);
+        if (!$p) watchsync_jerr('Not on your reel.');
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jerr('Connect Plex first — see the You tab.');
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
+        if (!$uri) watchsync_jerr($perr, 502);
         $user['plex_token'] = $stoken;   // downstream PMS calls use the server-scoped token
         $key = trim((string)($in['plex_key'] ?? ''));
         if ($key === '') $key = (string)($p['plex_key'] ?? '');
         $cands = [];
         if ($key === '') {
-            $f = plex_find_show($user, $uri, $p);
+            $f = watchsync_plex_find_show($user, $uri, $p);
             $key = (string)($f['match'] ?? '');
             $cands = $f['candidates'];
-            if ($key === '') jout(['matched' => false, 'candidates' => $cands]);
+            if ($key === '') watchsync_jout(['matched' => false, 'candidates' => $cands]);
         }
         if ($p['kind'] === 'movie') {
-            $m = plex_movie_watched($user, $uri, $key);
+            $m = watchsync_plex_movie_watched($user, $uri, $key);
             if (!$m) {
-                $f = plex_find_show($user, $uri, $p);
-                jout(['matched' => false, 'candidates' => $f['candidates']]);
+                $f = watchsync_plex_find_show($user, $uri, $p);
+                watchsync_jout(['matched' => false, 'candidates' => $f['candidates']]);
             }
-            jout(['matched' => true, 'plex_key' => $key, 'kind' => 'movie',
+            watchsync_jout(['matched' => true, 'plex_key' => $key, 'kind' => 'movie',
                   'current' => ['watched' => (int)$p['watched']],
                   'plex' => ['watched' => $m['watched'], 'title' => $m['title']]]);
         }
-        [$key, $pos] = plex_positions_healed($user, $uri, $key, (int)$p['season'], (int)$p['episode'],
+        [$key, $pos] = watchsync_plex_positions_healed($user, $uri, $key, (int)$p['season'], (int)$p['episode'],
             function ($fixed) use ($u, $sid) {
-                db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
+                watchsync_db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
                     ->execute([$fixed, $u, $sid]);
             });
         if ($pos === null) {
-            $f = plex_find_show($user, $uri, $p);
-            jout(['matched' => false, 'candidates' => $f['candidates']]);
+            $f = watchsync_plex_find_show($user, $uri, $p);
+            watchsync_jout(['matched' => false, 'candidates' => $f['candidates']]);
         }
         if (!empty($pos['seasons'])) {   // free structure data — save it for everyone
-            save_seasons((int)$p['show_id'], merge_seasons($p['seasons'] ?? null, $pos['seasons']));
+            watchsync_save_seasons((int)$p['show_id'], watchsync_merge_seasons($p['seasons'] ?? null, $pos['seasons']));
         }
-        jout(['matched' => true, 'plex_key' => $key, 'kind' => $p['kind'],
+        watchsync_jout(['matched' => true, 'plex_key' => $key, 'kind' => $p['kind'],
               'current' => ['season' => (int)$p['season'], 'episode' => (int)$p['episode'],
                             'title' => $pos['current_title']],
               'plex' => $pos['far']]);
     }
 
     case 'plex_sync_apply': {
-        $u = uid();
+        $u = watchsync_uid();
         $key = trim((string)($in['plex_key'] ?? ''));
-        if ($key === '') jerr('Missing Plex match.');
-        db()->prepare('UPDATE progress SET season=?, episode=?, watched=?, plex_key=?,
+        if ($key === '') watchsync_jerr('Missing Plex match.');
+        watchsync_db()->prepare('UPDATE progress SET season=?, episode=?, watched=?, plex_key=?,
                        last_plex_sync=CURRENT_TIMESTAMP, updated=CURRENT_TIMESTAMP
                        WHERE user_id=? AND show_id=?')
             ->execute([max(1, (int)($in['season'] ?? 1)), max(0, (int)($in['episode'] ?? 0)),
                        !empty($in['watched']) ? 1 : 0, $key, $u, (int)($in['show_id'] ?? 0)]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'plex_refresh_structures': {   // pull season/episode structure from Plex for your reel
-        $u = uid();
-        $user = user_row($u);
-        if (empty($user['plex_token'])) jerr('Connect Plex first — see the You tab.');
-        [$uri, $stoken, $perr] = plex_connect($user);
-        if (!$uri) jerr($perr, 502);
+        $u = watchsync_uid();
+        $user = watchsync_user_row($u);
+        if (empty($user['plex_token'])) watchsync_jerr('Connect Plex first — see the You tab.');
+        [$uri, $stoken, $perr] = watchsync_plex_connect($user);
+        if (!$uri) watchsync_jerr($perr, 502);
         $user['plex_token'] = $stoken;
-        $s = db()->prepare("SELECT p.show_id, p.plex_key, s.title, s.kind, s.seasons
+        $s = watchsync_db()->prepare("SELECT p.show_id, p.plex_key, s.title, s.kind, s.seasons
                             FROM progress p JOIN shows s ON s.id=p.show_id
                             WHERE p.user_id=? AND s.kind != 'movie' LIMIT 25");
         $s->execute([$u]);
@@ -1097,55 +1099,55 @@ if ($api !== null) {
         foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $key = (string)($row['plex_key'] ?? '');
             if ($key === '') {
-                $f = plex_find_show($user, $uri, $row);
+                $f = watchsync_plex_find_show($user, $uri, $row);
                 $key = (string)($f['match'] ?? '');
                 if ($key === '') { $missed[] = $row['title']; continue; }
-                db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
+                watchsync_db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
                     ->execute([$key, $u, (int)$row['show_id']]);
                 $matched++;
             }
-            [$key, $pos] = plex_positions_healed($user, $uri, $key, 0, 0,
+            [$key, $pos] = watchsync_plex_positions_healed($user, $uri, $key, 0, 0,
                 function ($fixed) use ($u, $row) {
-                    db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
+                    watchsync_db()->prepare('UPDATE progress SET plex_key=? WHERE user_id=? AND show_id=?')
                         ->execute([$fixed, $u, (int)$row['show_id']]);
                 });
             if ($pos && !empty($pos['seasons'])) {
-                save_seasons((int)$row['show_id'], merge_seasons($row['seasons'], $pos['seasons']));
+                watchsync_save_seasons((int)$row['show_id'], watchsync_merge_seasons($row['seasons'], $pos['seasons']));
                 $updated++;
             }
         }
-        jout(['ok' => true, 'updated' => $updated, 'matched' => $matched, 'missed' => $missed]);
+        watchsync_jout(['ok' => true, 'updated' => $updated, 'matched' => $matched, 'missed' => $missed]);
     }
 
     case 'plex_auto_set': {
-        $u = uid();
-        db()->prepare('UPDATE progress SET plex_auto=? WHERE user_id=? AND show_id=?')
+        $u = watchsync_uid();
+        watchsync_db()->prepare('UPDATE progress SET plex_auto=? WHERE user_id=? AND show_id=?')
             ->execute([!empty($in['on']) ? 1 : 0, $u, (int)($in['show_id'] ?? 0)]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'plex_autosync': {   // runs on sign-in; piggybacks the daily all-user sweep
-        $u = uid();
+        $u = watchsync_uid();
         $n = 0;
-        try { $n = plex_autosync_for($u); } catch (Throwable $e) { /* non-fatal */ }
-        try { plex_sweep_if_due(); } catch (Throwable $e) { /* non-fatal */ }
-        jout(['ok' => true, 'updated' => $n]);
+        try { $n = watchsync_plex_autosync_for($u); } catch (Throwable $e) { /* non-fatal */ }
+        try { watchsync_plex_sweep_if_due(); } catch (Throwable $e) { /* non-fatal */ }
+        watchsync_jout(['ok' => true, 'updated' => $n]);
     }
 
     case 'progress_status': {
-        $u = uid();
+        $u = watchsync_uid();
         $st = (string)($in['status'] ?? '');
-        if (!in_array($st, ['watching', 'watched', 'stalled'], true)) jerr('Bad status.');
-        db()->prepare('UPDATE progress SET status=?, updated=CURRENT_TIMESTAMP WHERE user_id=? AND show_id=?')
+        if (!in_array($st, ['watching', 'watched', 'stalled'], true)) watchsync_jerr('Bad status.');
+        watchsync_db()->prepare('UPDATE progress SET status=?, updated=CURRENT_TIMESTAMP WHERE user_id=? AND show_id=?')
             ->execute([$st, $u, (int)($in['show_id'] ?? 0)]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'account_delete': {
-        $u = uid();
+        $u = watchsync_uid();
         if (mb_strtolower(trim((string)($in['confirm_name'] ?? ''))) !== mb_strtolower($_SESSION['name']))
-            jerr('Type your exact name to confirm.');
-        $d = db();
+            watchsync_jerr('Type your exact name to confirm.');
+        $d = watchsync_db();
         $s = $d->prepare('SELECT group_id FROM members WHERE user_id=?');
         $s->execute([$u]);
         foreach ($s->fetchAll(PDO::FETCH_COLUMN) as $gid) {
@@ -1169,129 +1171,129 @@ if ($api !== null) {
         $d->prepare('DELETE FROM progress WHERE user_id=?')->execute([$u]);
         $d->prepare('DELETE FROM auth_tokens WHERE user_id=?')->execute([$u]);
         $d->prepare('DELETE FROM users WHERE id=?')->execute([$u]);
-        remember_forget();
+        watchsync_remember_forget();
         session_destroy();
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'search': {
-        uid();
-        jout(['results' => do_search((string)($in['q'] ?? ''), (string)($in['kind'] ?? 'tv')),
+        watchsync_uid();
+        watchsync_jout(['results' => watchsync_do_search((string)($in['q'] ?? ''), (string)($in['kind'] ?? 'tv')),
               'movie_key' => TMDB_API_KEY !== '']);
     }
 
     case 'track': {
-        $u = uid(); $sh = $in['show'] ?? [];
-        foreach (['source','source_id','kind','title'] as $k) if (empty($sh[$k])) jerr('Bad show data.');
-        if (!in_array($sh['kind'], ['tv','anime','movie'], true)) jerr('Bad kind.');
-        $sid = upsert_show($sh);
-        db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)')->execute([$u, $sid]);
-        jout(['ok' => true, 'show_id' => $sid]);
+        $u = watchsync_uid(); $sh = $in['show'] ?? [];
+        foreach (['source','source_id','kind','title'] as $k) if (empty($sh[$k])) watchsync_jerr('Bad show data.');
+        if (!in_array($sh['kind'], ['tv','anime','movie'], true)) watchsync_jerr('Bad kind.');
+        $sid = watchsync_upsert_show($sh);
+        watchsync_db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)')->execute([$u, $sid]);
+        watchsync_jout(['ok' => true, 'show_id' => $sid]);
     }
 
     case 'track_existing': {   // start tracking a title already in the room's programme
-        $u = uid(); $sid = (int)($in['show_id'] ?? 0);
-        $s = db()->prepare('SELECT id FROM shows WHERE id=?');
+        $u = watchsync_uid(); $sid = (int)($in['show_id'] ?? 0);
+        $s = watchsync_db()->prepare('SELECT id FROM shows WHERE id=?');
         $s->execute([$sid]);
-        if (!$s->fetchColumn()) jerr('Unknown title.');
-        db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)')->execute([$u, $sid]);
-        jout(['ok' => true]);
+        if (!$s->fetchColumn()) watchsync_jerr('Unknown title.');
+        watchsync_db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)')->execute([$u, $sid]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'room_show_add': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
         if (!empty($in['show_id'])) {
             $sid = (int)$in['show_id'];
-            $s = db()->prepare('SELECT id FROM shows WHERE id=?');
+            $s = watchsync_db()->prepare('SELECT id FROM shows WHERE id=?');
             $s->execute([$sid]);
-            if (!$s->fetchColumn()) jerr('Unknown title.');
+            if (!$s->fetchColumn()) watchsync_jerr('Unknown title.');
         } else {
             $sh = $in['show'] ?? [];
-            foreach (['source','source_id','kind','title'] as $k) if (empty($sh[$k])) jerr('Bad show data.');
-            if (!in_array($sh['kind'], ['tv','anime','movie'], true)) jerr('Bad kind.');
-            $sid = upsert_show($sh);
+            foreach (['source','source_id','kind','title'] as $k) if (empty($sh[$k])) watchsync_jerr('Bad show data.');
+            if (!in_array($sh['kind'], ['tv','anime','movie'], true)) watchsync_jerr('Bad kind.');
+            $sid = watchsync_upsert_show($sh);
         }
-        db()->prepare('INSERT OR IGNORE INTO room_shows (group_id, show_id, added_by, sort_order)
+        watchsync_db()->prepare('INSERT OR IGNORE INTO room_shows (group_id, show_id, added_by, sort_order)
                        VALUES (?,?,?, (SELECT COALESCE(MAX(sort_order),0)+1 FROM room_shows WHERE group_id=?))')
             ->execute([$gid, $sid, $u, $gid]);
-        jout(['ok' => true, 'show_id' => $sid]);
+        watchsync_jout(['ok' => true, 'show_id' => $sid]);
     }
 
     case 'room_set_progress': {   // any member moves everyone (or one person) to a position
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
         $sid = (int)($in['show_id'] ?? 0);
-        $s = db()->prepare('SELECT id FROM shows WHERE id=?');
+        $s = watchsync_db()->prepare('SELECT id FROM shows WHERE id=?');
         $s->execute([$sid]);
-        if (!$s->fetchColumn()) jerr('Unknown title.');
+        if (!$s->fetchColumn()) watchsync_jerr('Unknown title.');
         $season  = max(1, (int)($in['season'] ?? 1));
         $episode = max(0, (int)($in['episode'] ?? 0));
         $watched = !empty($in['watched']) ? 1 : 0;
         $target = $in['user_id'] ?? 'all';
         if ($target === 'all') {
-            $s = db()->prepare('SELECT user_id FROM members WHERE group_id=?');
+            $s = watchsync_db()->prepare('SELECT user_id FROM members WHERE group_id=?');
             $s->execute([$gid]);
             $targets = array_map('intval', array_column($s->fetchAll(PDO::FETCH_ASSOC), 'user_id'));
         } else {
             $t = (int)$target;
-            if (!member_of($gid, $t)) jerr('They are not in this room.');
+            if (!watchsync_member_of($gid, $t)) watchsync_jerr('They are not in this room.');
             $targets = [$t];
         }
-        $ins = db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)');
-        $upd = db()->prepare('UPDATE progress SET season=?, episode=?, watched=?, updated=CURRENT_TIMESTAMP
+        $ins = watchsync_db()->prepare('INSERT OR IGNORE INTO progress (user_id, show_id) VALUES (?,?)');
+        $upd = watchsync_db()->prepare('UPDATE progress SET season=?, episode=?, watched=?, updated=CURRENT_TIMESTAMP
                               WHERE user_id=? AND show_id=?');
         foreach ($targets as $t) {
             $ins->execute([$t, $sid]);
             $upd->execute([$season, $episode, $watched, $t, $sid]);
         }
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'room_reorder': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
         $order = $in['order'] ?? [];
-        if (!is_array($order)) jerr('Bad order.');
-        $s = db()->prepare('UPDATE room_shows SET sort_order=? WHERE group_id=? AND show_id=?');
+        if (!is_array($order)) watchsync_jerr('Bad order.');
+        $s = watchsync_db()->prepare('UPDATE room_shows SET sort_order=? WHERE group_id=? AND show_id=?');
         foreach (array_values($order) as $i => $sid) $s->execute([$i + 1, $gid, (int)$sid]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'room_show_remove': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
-        db()->prepare('DELETE FROM room_shows WHERE group_id=? AND show_id=?')
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        watchsync_db()->prepare('DELETE FROM room_shows WHERE group_id=? AND show_id=?')
             ->execute([$gid, (int)($in['show_id'] ?? 0)]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'untrack': {
-        $u = uid();
-        $s = db()->prepare('DELETE FROM progress WHERE user_id=? AND show_id=?');
+        $u = watchsync_uid();
+        $s = watchsync_db()->prepare('DELETE FROM progress WHERE user_id=? AND show_id=?');
         $s->execute([$u, (int)($in['show_id'] ?? 0)]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'progress': {
-        $u = uid();
-        $s = db()->prepare('UPDATE progress SET season=?, episode=?, watched=?, updated=CURRENT_TIMESTAMP
+        $u = watchsync_uid();
+        $s = watchsync_db()->prepare('UPDATE progress SET season=?, episode=?, watched=?, updated=CURRENT_TIMESTAMP
                             WHERE user_id=? AND show_id=?');
         $s->execute([max(1, (int)($in['season'] ?? 1)), max(0, (int)($in['episode'] ?? 0)),
                      !empty($in['watched']) ? 1 : 0, $u, (int)($in['show_id'] ?? 0)]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'my_shows': {
-        $u = uid();
-        $s = db()->prepare('SELECT s.*, p.season, p.episode, p.watched, p.status,
+        $u = watchsync_uid();
+        $s = watchsync_db()->prepare('SELECT s.*, p.season, p.episode, p.watched, p.status,
                                    p.plex_key, p.plex_auto, p.updated
                             FROM progress p JOIN shows s ON s.id = p.show_id
                             WHERE p.user_id=? ORDER BY p.updated DESC');
         $s->execute([$u]);
         $shows = $s->fetchAll(PDO::FETCH_ASSOC);
         // which of your rooms have this title on their programme
-        $r = db()->prepare('SELECT rs.show_id, g.id, g.name FROM room_shows rs
+        $r = watchsync_db()->prepare('SELECT rs.show_id, g.id, g.name FROM room_shows rs
                             JOIN groups_ g ON g.id = rs.group_id
                             JOIN members m ON m.group_id = g.id AND m.user_id = ?
                             ORDER BY g.name COLLATE NOCASE');
@@ -1302,125 +1304,125 @@ if ($api !== null) {
         }
         foreach ($shows as &$sh) $sh['rooms'] = $byShow[(int)$sh['id']] ?? [];
         unset($sh);
-        jout(['shows' => $shows]);
+        watchsync_jout(['shows' => $shows]);
     }
 
     case 'group_create': {
-        $u = uid();
+        $u = watchsync_uid();
         $name = trim($in['name'] ?? '');
-        if ($name === '' || mb_strlen($name) > 40) jerr('Room name: 1–40 characters.');
-        $d = db();
+        if ($name === '' || mb_strlen($name) > 40) watchsync_jerr('Room name: 1–40 characters.');
+        $d = watchsync_db();
         $s = $d->prepare('INSERT INTO groups_ (name, code, is_direct, created_by) VALUES (?,?,0,?)');
-        $s->execute([$name, invite_code(), $u]);
+        $s->execute([$name, watchsync_invite_code(), $u]);
         $gid = (int)$d->lastInsertId();
         $d->prepare('INSERT INTO members (group_id, user_id) VALUES (?,?)')->execute([$gid, $u]);
-        jout(['ok' => true, 'group_id' => $gid]);
+        watchsync_jout(['ok' => true, 'group_id' => $gid]);
     }
 
     case 'direct_create': {
-        $u = uid();
-        $s = db()->prepare('SELECT id, name FROM users WHERE name=?');
+        $u = watchsync_uid();
+        $s = watchsync_db()->prepare('SELECT id, name FROM users WHERE name=?');
         $s->execute([trim($in['username'] ?? '')]);
         $other = $s->fetch(PDO::FETCH_ASSOC);
-        if (!$other) jerr('No one by that name here yet.');
-        if ((int)$other['id'] === $u) jerr("That's you.");
+        if (!$other) watchsync_jerr('No one by that name here yet.');
+        if ((int)$other['id'] === $u) watchsync_jerr("That's you.");
         // reuse an existing direct share between the two, if any
-        $s = db()->prepare('SELECT g.id FROM groups_ g
+        $s = watchsync_db()->prepare('SELECT g.id FROM groups_ g
                             JOIN members a ON a.group_id=g.id AND a.user_id=?
                             JOIN members b ON b.group_id=g.id AND b.user_id=?
                             WHERE g.is_direct=1');
         $s->execute([$u, (int)$other['id']]);
-        if ($gid = $s->fetchColumn()) jout(['ok' => true, 'group_id' => (int)$gid, 'existing' => true]);
-        $d = db();
+        if ($gid = $s->fetchColumn()) watchsync_jout(['ok' => true, 'group_id' => (int)$gid, 'existing' => true]);
+        $d = watchsync_db();
         $name = $_SESSION['name'] . ' & ' . $other['name'];
         $s = $d->prepare('INSERT INTO groups_ (name, code, is_direct, created_by) VALUES (?,?,1,?)');
-        $s->execute([$name, invite_code(), $u]);
+        $s->execute([$name, watchsync_invite_code(), $u]);
         $gid = (int)$d->lastInsertId();
         $m = $d->prepare('INSERT INTO members (group_id, user_id) VALUES (?,?)');
         $m->execute([$gid, $u]);
         $m->execute([$gid, (int)$other['id']]);
-        jout(['ok' => true, 'group_id' => $gid]);
+        watchsync_jout(['ok' => true, 'group_id' => $gid]);
     }
 
     case 'group_join': {
-        $u = uid();
-        $s = db()->prepare('SELECT id, is_direct FROM groups_ WHERE code=?');
+        $u = watchsync_uid();
+        $s = watchsync_db()->prepare('SELECT id, is_direct FROM groups_ WHERE code=?');
         $s->execute([strtoupper(trim($in['code'] ?? ''))]);
         $g = $s->fetch(PDO::FETCH_ASSOC);
-        if (!$g) jerr('No room with that code.');
-        if ($g['is_direct']) jerr('That is a private one-to-one share.');
-        db()->prepare('INSERT OR IGNORE INTO members (group_id, user_id) VALUES (?,?)')
+        if (!$g) watchsync_jerr('No room with that code.');
+        if ($g['is_direct']) watchsync_jerr('That is a private one-to-one share.');
+        watchsync_db()->prepare('INSERT OR IGNORE INTO members (group_id, user_id) VALUES (?,?)')
             ->execute([(int)$g['id'], $u]);
-        jout(['ok' => true, 'group_id' => (int)$g['id']]);
+        watchsync_jout(['ok' => true, 'group_id' => (int)$g['id']]);
     }
 
     case 'group_add': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
-        $s = db()->prepare('SELECT is_direct FROM groups_ WHERE id=?');
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        $s = watchsync_db()->prepare('SELECT is_direct FROM groups_ WHERE id=?');
         $s->execute([$gid]);
-        if ($s->fetchColumn()) jerr('One-to-one shares stay one-to-one.');
-        $s = db()->prepare('SELECT id FROM users WHERE name=?');
+        if ($s->fetchColumn()) watchsync_jerr('One-to-one shares stay one-to-one.');
+        $s = watchsync_db()->prepare('SELECT id FROM users WHERE name=?');
         $s->execute([trim($in['username'] ?? '')]);
         $oid = $s->fetchColumn();
-        if (!$oid) jerr('No one by that name here yet.');
-        db()->prepare('INSERT OR IGNORE INTO members (group_id, user_id) VALUES (?,?)')
+        if (!$oid) watchsync_jerr('No one by that name here yet.');
+        watchsync_db()->prepare('INSERT OR IGNORE INTO members (group_id, user_id) VALUES (?,?)')
             ->execute([$gid, (int)$oid]);
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'group_remove': {   // remove someone (creator) or leave (self)
-        $u = uid();
+        $u = watchsync_uid();
         $gid = (int)($in['group_id'] ?? 0);
         $target = (int)($in['user_id'] ?? 0);
-        $s = db()->prepare('SELECT created_by, is_direct FROM groups_ WHERE id=?');
+        $s = watchsync_db()->prepare('SELECT created_by, is_direct FROM groups_ WHERE id=?');
         $s->execute([$gid]);
         $g = $s->fetch(PDO::FETCH_ASSOC);
-        if (!$g || !member_of($gid, $u)) jerr('Not your room.', 403);
-        if ($target !== $u && (int)$g['created_by'] !== $u) jerr('Only the room creator can remove others.', 403);
-        db()->prepare('DELETE FROM members WHERE group_id=? AND user_id=?')->execute([$gid, $target]);
+        if (!$g || !watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        if ($target !== $u && (int)$g['created_by'] !== $u) watchsync_jerr('Only the room creator can remove others.', 403);
+        watchsync_db()->prepare('DELETE FROM members WHERE group_id=? AND user_id=?')->execute([$gid, $target]);
         // dissolve empty rooms and broken direct shares
-        $s = db()->prepare('SELECT COUNT(*) FROM members WHERE group_id=?');
+        $s = watchsync_db()->prepare('SELECT COUNT(*) FROM members WHERE group_id=?');
         $s->execute([$gid]);
         $left = (int)$s->fetchColumn();
         if ($left === 0 || ($g['is_direct'] && $left < 2)) {
-            db()->prepare('DELETE FROM members WHERE group_id=?')->execute([$gid]);
-            db()->prepare('DELETE FROM groups_ WHERE id=?')->execute([$gid]);
+            watchsync_db()->prepare('DELETE FROM members WHERE group_id=?')->execute([$gid]);
+            watchsync_db()->prepare('DELETE FROM groups_ WHERE id=?')->execute([$gid]);
         }
-        jout(['ok' => true]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'group_rename': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
         $name = trim($in['name'] ?? '');
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
-        if ($name === '' || mb_strlen($name) > 40) jerr('Room name: 1–40 characters.');
-        db()->prepare('UPDATE groups_ SET name=? WHERE id=?')->execute([$name, $gid]);
-        jout(['ok' => true]);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        if ($name === '' || mb_strlen($name) > 40) watchsync_jerr('Room name: 1–40 characters.');
+        watchsync_db()->prepare('UPDATE groups_ SET name=? WHERE id=?')->execute([$name, $gid]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'group_delete': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        $s = db()->prepare('SELECT created_by FROM groups_ WHERE id=?');
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        $s = watchsync_db()->prepare('SELECT created_by FROM groups_ WHERE id=?');
         $s->execute([$gid]);
-        if ((int)$s->fetchColumn() !== $u) jerr('Only the room creator can close it.', 403);
-        db()->prepare('DELETE FROM members WHERE group_id=?')->execute([$gid]);
-        db()->prepare('DELETE FROM groups_ WHERE id=?')->execute([$gid]);
-        jout(['ok' => true]);
+        if ((int)$s->fetchColumn() !== $u) watchsync_jerr('Only the room creator can close it.', 403);
+        watchsync_db()->prepare('DELETE FROM members WHERE group_id=?')->execute([$gid]);
+        watchsync_db()->prepare('DELETE FROM groups_ WHERE id=?')->execute([$gid]);
+        watchsync_jout(['ok' => true]);
     }
 
     case 'groups': {
-        $u = uid();
-        $s = db()->prepare('SELECT g.id, g.name, g.code, g.is_direct, g.created_by,
+        $u = watchsync_uid();
+        $s = watchsync_db()->prepare('SELECT g.id, g.name, g.code, g.is_direct, g.created_by,
                                    (SELECT COUNT(*) FROM members m2 WHERE m2.group_id=g.id) AS member_count
                             FROM groups_ g JOIN members m ON m.group_id=g.id
                             WHERE m.user_id=? ORDER BY g.is_direct, g.name COLLATE NOCASE');
         $s->execute([$u]);
         $groups = $s->fetchAll(PDO::FETCH_ASSOC);
-        $roomQ = db()->prepare('SELECT s.image FROM room_shows rs JOIN shows s ON s.id=rs.show_id
+        $roomQ = watchsync_db()->prepare('SELECT s.image FROM room_shows rs JOIN shows s ON s.id=rs.show_id
                                 WHERE rs.group_id=? AND s.image IS NOT NULL
                                 ORDER BY rs.added DESC LIMIT 5');
-        $directQ = db()->prepare('SELECT s.image, MAX(p.updated) AS u FROM members m
+        $directQ = watchsync_db()->prepare('SELECT s.image, MAX(p.updated) AS u FROM members m
                                   JOIN progress p ON p.user_id=m.user_id
                                   JOIN shows s ON s.id=p.show_id
                                   WHERE m.group_id=? AND s.image IS NOT NULL
@@ -1431,13 +1433,13 @@ if ($api !== null) {
             $g['posters'] = array_column($q->fetchAll(PDO::FETCH_ASSOC), 'image');
         }
         unset($g);
-        jout(['groups' => $groups]);
+        watchsync_jout(['groups' => $groups]);
     }
 
     case 'group_detail': {
-        $u = uid(); $gid = (int)($in['group_id'] ?? 0);
-        if (!member_of($gid, $u)) jerr('Not your room.', 403);
-        $d = db();
+        $u = watchsync_uid(); $gid = (int)($in['group_id'] ?? 0);
+        if (!watchsync_member_of($gid, $u)) watchsync_jerr('Not your room.', 403);
+        $d = watchsync_db();
         $s = $d->prepare('SELECT id, name, code, is_direct, created_by FROM groups_ WHERE id=?');
         $s->execute([$gid]);
         $g = $s->fetch(PDO::FETCH_ASSOC);
@@ -1509,10 +1511,10 @@ if ($api !== null) {
                 elseif (empty($shows[$sid]['plex_key']) && !empty($r['plex_key'])) $shows[$sid]['plex_key'] = $r['plex_key'];
             }
         }
-        jout(['group' => $g, 'members' => $members, 'shows' => array_values($shows), 'you' => $u]);
+        watchsync_jout(['group' => $g, 'members' => $members, 'shows' => array_values($shows), 'you' => $u]);
     }
 
-    default: jerr('Unknown action.', 404);
+    default: watchsync_jerr('Unknown action.', 404);
     }
 }
 
