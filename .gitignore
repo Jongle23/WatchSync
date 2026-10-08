@@ -1,0 +1,19 @@
+# SQLite database + WAL sidecars — real user data, never commit
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# scratch edit scripts (see CLAUDE.md §3)
+edit*.py
+/tmp/
+
+# editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# python
+__pycache__/
+*.pyc
