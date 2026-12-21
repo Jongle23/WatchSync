@@ -12,8 +12,8 @@ no dependencies — PHP + SQLite + vanilla JS in one file.
 
 ## What it does
 
-- **Track anything** — TV, anime and movies, searched from TVmaze, MyAnimeList
-  (Jikan), TMDB and iTunes, with real season/episode structure.
+- **Track anything** — TV, anime and movies, searched from TVmaze, AniList,
+  TMDB and iTunes, with real season/episode structure.
 - **Screening rooms** — named groups with invite links, a shared programme you
   can build and reorder before anyone joins, and 1:1 shares that mirror two
   reels automatically.

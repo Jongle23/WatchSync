@@ -51,7 +51,7 @@ PLUGIN_LICENSE = PLUGIN_DIR / "LICENSE.md"
 LICENSE = ROOT / "LICENSE.md"
 PLUGIN_ZIP = ROOT / "dist" / "watchsync.zip"
 
-PLUGIN_VERSION = "1.1.0"   # bump on every plugin release
+PLUGIN_VERSION = "1.1.1"   # bump on every plugin release
 
 OLD_HEAD = """define('TMDB_API_KEY', '');           // optional
 define('DB_FILE', __DIR__ . '/watchsync.sqlite');
@@ -246,6 +246,9 @@ An existing Code Snippets database (wp-content/uploads/watchsync.sqlite) is move
 == Changelog ==
 
 = {PLUGIN_VERSION} =
+* Anime search works again: now uses AniList, replacing the Jikan API that shut down in October 2026. Anime already tracked is unaffected.
+
+= 1.1.0 =
 * Placeholder members: add people to a room without an account, then merge them into the real person when they join.
 * Faster loading: one request for first paint, cached reel on repeat visits, no session queueing behind Plex, starts before the theme loads.
 

@@ -106,7 +106,7 @@ number — they drift.
 | Banner | Holds |
 |---|---|
 | `BOOTSTRAP` | config constants, session setup, `watchsync_db()` + full schema/migrations, JSON helpers (`watchsync_jout`/`watchsync_jerr`), `watchsync_uid()`, `watchsync_member_of()` |
-| `SHOW SEARCH (PROXIED)` | TVmaze / Jikan / TMDB / iTunes search + `watchsync_fetch_show_meta`, `watchsync_upsert_show` |
+| `SHOW SEARCH (PROXIED)` | TVmaze / AniList / TMDB / iTunes search + `watchsync_fetch_show_meta`, `watchsync_upsert_show` |
 | `PERSISTENT SIGN-IN` | `watchsync_remember_issue` / `watchsync_remember_forget` / `watchsync_remember_restore` |
 | `PLEX` | everything Plex — see §6 |
 | `API` | one `switch ($api)` with ~45 endpoints; each `case` ends in `watchsync_jout()` |
@@ -146,6 +146,11 @@ on existing databases.
 | `members`, `room_shows` | membership; room programme with `sort_order` |
 | `plex_cache` | per-user watch history JSON, 15-minute TTL |
 | `meta` | key/value: `plex_cid` (stable Plex client id), `last_sweep` |
+
+**`shows.source = 'jikan'` means "MyAnimeList id"**, not the Jikan API (shut
+down October 2026). Anime now comes from AniList, which carries MAL ids, so new
+results reuse that key and match titles people already track. `'anilist'` is only
+for anime with no MAL id. Don't rename or "clean up" the value.
 
 **Placeholders** are `users` rows with `placeholder=1`: a seat in a room for
 someone without an account, positioned via the projectionist. Their login
@@ -293,12 +298,12 @@ aesthetic assumed — ask before any significant restyle.
 
 - **Untested by me, verified only by the user in production**: everything Plex.
   This environment cannot reach a Plex server.
-- **TVmaze/Jikan may be blocked outbound from the host.** Never confirmed. Shows
+- **TVmaze/AniList may be blocked outbound from the host.** Never confirmed. Shows
   sometimes arrive with no season structure, which is why Plex is now the primary
   structure source and why numeric S/E input fields exist as a fallback. If
   external search seems dead, test the host's outbound access before debugging
   app logic.
-- **Anime matching is weakest** — MAL vs Plex naming and season splits differ.
+- **Anime matching is weakest** — AniList vs Plex naming and season splits differ.
   The manual "search your Plex library" picker is the intended escape hatch.
 - **No rate limiting on login**, 4-character minimum password. Acceptable for a
   private friend group, not for a public URL. Registration is open to anyone who

@@ -3,7 +3,7 @@
  * Plugin Name:       WatchSync
  * Plugin URI:        https://github.com/Jongle23/WatchSync
  * Description:       Group watch-progress tracker for TV, anime and movies, with optional Plex sync. The app lives at yoursite.com/?watchsync=1.
- * Version:           1.1.0
+ * Version:           1.1.1
  * Requires at least: 6.0
  * Requires PHP:      8.0
  * Author:            Jongle
@@ -14,7 +14,7 @@
 
 defined('ABSPATH') || exit;
 
-define('WATCHSYNC_VERSION', '1.1.0');
+define('WATCHSYNC_VERSION', '1.1.1');
 
 /* ========================= WORDPRESS GLUE ========================= */
 
@@ -108,7 +108,7 @@ add_filter('plugin_action_links_' . plugin_basename(__FILE__), function (array $
  *
  * Show data sources (server-side proxy, with automatic fallback):
  *   TV     : TVmaze (no key)            -> TMDB TV (if key below)
- *   Anime  : Jikan / MyAnimeList (no key) -> TVmaze
+ *   Anime  : AniList (no key)           -> TVmaze
  *   Movies : TMDB (if key below)        -> iTunes Search (no key)
  *
  * OPTIONAL: paste a free TMDB API key below for best movie results.
@@ -365,9 +365,15 @@ function watchsync_invite_code(): string {
     return $c;
 }
 
-/* HTTP GET with timeout; tries streams, falls back to cURL. */
-function watchsync_http_get(string $url): ?string {
-    $ctx = stream_context_create(['http' => ['timeout' => 8, 'header' => "User-Agent: NighthawkWatchSync/1.0\r\n"]]);
+/* HTTP GET (or JSON POST, when $json is given) with timeout; tries streams, falls back to cURL. */
+function watchsync_http_get(string $url, ?string $json = null): ?string {
+    $http = ['timeout' => 8, 'header' => "User-Agent: NighthawkWatchSync/1.0\r\n"];
+    if ($json !== null) {
+        $http['method'] = 'POST';
+        $http['header'] .= "Content-Type: application/json\r\nAccept: application/json\r\n";
+        $http['content'] = $json;
+    }
+    $ctx = stream_context_create(['http' => $http]);
     $out = @file_get_contents($url, false, $ctx);
     if ($out !== false) return $out;
     if (function_exists('curl_init')) {
@@ -376,11 +382,23 @@ function watchsync_http_get(string $url): ?string {
             CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 8,
             CURLOPT_FOLLOWLOCATION => true, CURLOPT_USERAGENT => 'NighthawkWatchSync/1.0',
         ]);
+        if ($json !== null) {
+            curl_setopt_array($ch, [
+                CURLOPT_POSTFIELDS => $json,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+            ]);
+        }
         $out = curl_exec($ch);
         curl_close($ch);
         if ($out !== false) return $out;
     }
     return null;
+}
+/* AniList GraphQL (keyless, ~30 requests/min per server); returns `data` or null. */
+function watchsync_anilist(string $query, array $vars): ?array {
+    $j = watchsync_http_get('https://graphql.anilist.co', json_encode(['query' => $query, 'variables' => $vars]));
+    $d = $j ? json_decode($j, true) : null;
+    return is_array($d['data'] ?? null) ? $d['data'] : null;
 }
 
 /* Fetch real season/episode structure; returns JSON string like {"1":13,"2":10} or null. */
@@ -392,13 +410,6 @@ function watchsync_fetch_seasons(string $source, string $source_id, ?int $total_
         if (is_array($d)) foreach ($d as $ep) {
             $se = (int)($ep['season'] ?? 0); $no = (int)($ep['number'] ?? 0);
             if ($se > 0 && $no > 0) $map[$se] = max($map[$se] ?? 0, $no);
-        }
-    } elseif ($source === 'jikan') {
-        if ($total_eps) $map[1] = $total_eps;
-        else {
-            $j = watchsync_http_get('https://api.jikan.moe/v4/anime/' . rawurlencode($source_id));
-            $d = $j ? json_decode($j, true) : null;
-            if (!empty($d['data']['episodes'])) $map[1] = (int)$d['data']['episodes'];
         }
     } elseif ($source === 'tmdb-tv' && TMDB_API_KEY !== '') {
         $j = watchsync_http_get('https://api.themoviedb.org/3/tv/' . rawurlencode($source_id)
@@ -422,11 +433,11 @@ function watchsync_fetch_show_meta(string $source, string $source_id, ?int $tota
         $d = $j ? json_decode($j, true) : null;
         if (is_array($d) && isset($d['status'])) $airing = $d['status'] === 'Running' ? 1 : 0;
         $seasons = watchsync_fetch_seasons($source, $source_id, $total_eps);
-    } elseif ($source === 'jikan') {
-        $j = watchsync_http_get('https://api.jikan.moe/v4/anime/' . rawurlencode($source_id));
-        $d = $j ? json_decode($j, true) : null;
-        if (isset($d['data']['airing'])) $airing = !empty($d['data']['airing']) ? 1 : 0;
-        $eps = $total_eps ?: (int)($d['data']['episodes'] ?? 0);
+    } elseif ($source === 'jikan' || $source === 'anilist') {   // 'jikan' ids are MyAnimeList's — see watchsync_search_anilist
+        $d = watchsync_anilist('query ($id: Int) { Media(' . ($source === 'jikan' ? 'idMal' : 'id')
+            . ': $id, type: ANIME) { episodes status } }', ['id' => (int)$source_id]);
+        if (isset($d['Media']['status'])) $airing = $d['Media']['status'] === 'RELEASING' ? 1 : 0;
+        $eps = $total_eps ?: (int)($d['Media']['episodes'] ?? 0);
         if ($eps > 0) $seasons = json_encode((object)[1 => $eps]);
     } elseif ($source === 'tmdb-tv' && TMDB_API_KEY !== '') {
         $j = watchsync_http_get('https://api.themoviedb.org/3/tv/' . rawurlencode($source_id)
@@ -496,18 +507,24 @@ function watchsync_search_tvmaze(string $q): array {
     }
     return $out;
 }
-function watchsync_search_jikan(string $q): array {
-    $j = watchsync_http_get('https://api.jikan.moe/v4/anime?q=' . rawurlencode($q) . '&limit=10&sfw=true');
-    $d = $j ? json_decode($j, true) : null;
-    if (empty($d['data']) || !is_array($d['data'])) return [];
+/* Anime used to come from Jikan (shut down Oct 2026), stored as source 'jikan' + MyAnimeList id.
+   AniList carries the same MAL ids, so results keep that key: titles already on someone's
+   reel stay one show instead of splitting in two. No MAL id yet -> AniList's own. */
+function watchsync_search_anilist(string $q): array {
+    $d = watchsync_anilist('query ($q: String) { Page(perPage: 10) {
+        media(search: $q, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
+            id idMal title { romaji english } episodes seasonYear startDate { year } coverImage { large }
+        } } }', ['q' => $q]);
+    if (empty($d['Page']['media']) || !is_array($d['Page']['media'])) return [];
     $out = [];
-    foreach ($d['data'] as $s) {
-        if (empty($s['mal_id'])) continue;
+    foreach ($d['Page']['media'] as $s) {
+        if (empty($s['id'])) continue;
         $out[] = [
-            'source' => 'jikan', 'source_id' => (string)$s['mal_id'],
-            'title' => $s['title'] ?? '?',
-            'image' => $s['images']['jpg']['image_url'] ?? null,
-            'year' => (string)($s['year'] ?? ''),
+            'source' => !empty($s['idMal']) ? 'jikan' : 'anilist',
+            'source_id' => (string)($s['idMal'] ?? $s['id']),
+            'title' => $s['title']['romaji'] ?? $s['title']['english'] ?? '?',
+            'image' => $s['coverImage']['large'] ?? null,
+            'year' => (string)($s['seasonYear'] ?? $s['startDate']['year'] ?? ''),
             'total_eps' => isset($s['episodes']) ? (int)$s['episodes'] : null,
         ];
     }
@@ -554,7 +571,7 @@ function watchsync_do_search(string $q, string $kind): array {
     if ($q === '') return [];
     switch ($kind) {
         case 'anime':
-            $r = watchsync_search_jikan($q);
+            $r = watchsync_search_anilist($q);
             if (!$r) $r = watchsync_search_tvmaze($q);          // backup
             return $r;
         case 'movie':
