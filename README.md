@@ -38,6 +38,15 @@ no dependencies — PHP + SQLite + vanilla JS in one file.
 2. If the Code Snippets version is installed, **deactivate that snippet first**.
 3. WordPress → Plugins → Add New → Upload Plugin → `dist/watchsync.zip` → Activate.
 4. Visit `https://yoursite.com/?watchsync=1`. Optional TMDB key: Settings → WatchSync.
+5. Automatic updates: in GitHub, create a
+   [fine-grained token](https://github.com/settings/personal-access-tokens/new)
+   with access to only this repository and **Contents: Read-only**, and paste it
+   into Settings → WatchSync. The plugin then installs each new release by itself.
+
+**Releasing:** bump `PLUGIN_VERSION` in `build.py`, add a changelog entry, build,
+commit and push to `main`. The `Release plugin` workflow publishes `vX.Y.Z` with
+`watchsync.zip`, and installed sites pick it up within about 12 hours (or click
+"Check for updates now" in Settings → WatchSync).
 
 The database lives in a randomly named folder under `wp-content/uploads` with
 web access denied. On activation, an existing Code Snippets database

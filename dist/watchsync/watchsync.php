@@ -3,18 +3,19 @@
  * Plugin Name:       WatchSync
  * Plugin URI:        https://github.com/Jongle23/WatchSync
  * Description:       Group watch-progress tracker for TV, anime and movies, with optional Plex sync. The app lives at yoursite.com/?watchsync=1.
- * Version:           1.1.1
+ * Version:           1.2.0
  * Requires at least: 6.0
  * Requires PHP:      8.0
  * Author:            Jongle
  * Author URI:        https://jongle.me
  * License:           WatchSync Source Available License
  * Text Domain:       watchsync
+ * Update URI:        https://github.com/Jongle23/WatchSync
  */
 
 defined('ABSPATH') || exit;
 
-define('WATCHSYNC_VERSION', '1.1.1');
+define('WATCHSYNC_VERSION', '1.2.0');
 
 /* ========================= WORDPRESS GLUE ========================= */
 
@@ -56,6 +57,15 @@ add_action('admin_init', function () {
         'type' => 'string', 'default' => '',
         'sanitize_callback' => fn($v) => preg_replace('/[^A-Za-z0-9]/', '', (string) $v),
     ]);
+    // Never shown back on the page: blank keeps the saved token, the checkbox removes it.
+    register_setting('watchsync', 'watchsync_github_token', [
+        'type' => 'string', 'default' => '',
+        'sanitize_callback' => function ($v) {
+            if (!empty($_POST['watchsync_github_token_clear'])) return '';
+            $v = substr(preg_replace('/[^A-Za-z0-9_]/', '', (string) $v), 0, 255);
+            return $v !== '' ? $v : (string) get_option('watchsync_github_token', '');
+        },
+    ]);
 });
 
 add_action('admin_menu', function () {
@@ -81,8 +91,38 @@ function watchsync_settings_page(): void {
                 <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">themoviedb.org</a>.</p>
             </td>
           </tr>
+          <?php $tok = watchsync_gh_token(); ?>
+          <tr>
+            <th scope="row"><label for="watchsync_github_token">GitHub token</label></th>
+            <td>
+              <input type="password" id="watchsync_github_token" name="watchsync_github_token" class="regular-text" autocomplete="new-password"
+                     placeholder="<?php echo esc_attr($tok !== '' ? 'Saved (ends ' . substr($tok, -4) . '). Leave blank to keep it' : 'github_pat_...'); ?>">
+              <?php if ($tok !== ''): ?>
+                <label><input type="checkbox" name="watchsync_github_token_clear" value="1"> Remove saved token</label>
+              <?php endif; ?>
+              <p class="description">For automatic updates from the private WatchSync repo. Create a
+                <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>
+                with access to only that repository and <em>Contents: Read-only</em>.</p>
+            </td>
+          </tr>
         </table>
         <?php submit_button(); ?>
+      </form>
+      <h2>Updates</h2>
+      <?php $rel = watchsync_gh_latest(); ?>
+      <p>Installed: <strong><?php echo esc_html(WATCHSYNC_VERSION); ?></strong>.
+        <?php if (!empty($rel['version'])): ?>
+          Latest release: <strong><?php echo esc_html($rel['version']); ?></strong>.
+          <?php echo version_compare($rel['version'], WATCHSYNC_VERSION, '>')
+              ? 'An update is waiting. It installs automatically, or from the Plugins page.' : 'Up to date.'; ?>
+        <?php else: ?>
+          Can't check for updates: <?php echo esc_html($rel['error'] ?? 'unknown error'); ?>
+        <?php endif; ?>
+      </p>
+      <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+        <input type="hidden" name="action" value="watchsync_check_updates">
+        <?php wp_nonce_field('watchsync_check_updates'); ?>
+        <?php submit_button('Check for updates now', 'secondary', 'submit', false); ?>
       </form>
       <p class="description">Built by <a href="https://jongle.me" target="_blank" rel="noopener">Jongle</a></p>
     </div>
@@ -94,6 +134,142 @@ add_filter('plugin_action_links_' . plugin_basename(__FILE__), function (array $
         '<a href="' . esc_url(admin_url('options-general.php?page=watchsync')) . '">Settings</a>',
         '<a href="' . esc_url(home_url('/?watchsync=1')) . '" target="_blank" rel="noopener">Open app</a>');
     return $links;
+});
+
+/* ========================== SELF-UPDATER ========================== */
+/* Updates come from GitHub releases of the private Jongle23/WatchSync repo:
+   a tag vX.Y.Z with a watchsync.zip asset, published by
+   .github/workflows/release.yml whenever PLUGIN_VERSION in build.py goes up.
+   The read-only token (Settings > WatchSync) is only ever sent to
+   api.github.com; the zip itself comes from GitHub's signed download link,
+   which needs no token, and is checked against the release's SHA-256. */
+
+define('WATCHSYNC_REPO', 'Jongle23/WatchSync');
+define('WATCHSYNC_ASSET_PREFIX', 'https://api.github.com/repos/' . WATCHSYNC_REPO . '/releases/assets/');
+
+function watchsync_gh_token(): string {
+    return (string) get_option('watchsync_github_token', '');
+}
+
+function watchsync_gh_headers(string $accept): array {
+    return [
+        'Authorization'        => 'Bearer ' . watchsync_gh_token(),
+        'Accept'               => $accept,
+        'X-GitHub-Api-Version' => '2022-11-28',
+    ];
+}
+
+/** Latest release as ['version','package','sha256','notes','date'], or ['error' => why]. Cached 6 h, failures 30 min. */
+function watchsync_gh_latest(bool $force = false): array {
+    $cached = get_site_transient('watchsync_gh_release');
+    if (!$force && is_array($cached)) return $cached;
+    if (watchsync_gh_token() === '') return ['error' => 'No GitHub token saved.'];
+
+    $res = wp_remote_get('https://api.github.com/repos/' . WATCHSYNC_REPO . '/releases/latest',
+        ['timeout' => 10, 'headers' => watchsync_gh_headers('application/vnd.github+json')]);
+    $code = is_wp_error($res) ? 0 : (int) wp_remote_retrieve_response_code($res);
+    $d = $code === 200 ? json_decode(wp_remote_retrieve_body($res), true) : null;
+
+    if (is_array($d)) {
+        $ver = ltrim((string) ($d['tag_name'] ?? ''), 'vV');
+        $asset = null;
+        foreach ((array) ($d['assets'] ?? []) as $a) {
+            if (($a['name'] ?? '') === 'watchsync.zip'
+                && str_starts_with((string) ($a['url'] ?? ''), WATCHSYNC_ASSET_PREFIX)) $asset = $a;
+        }
+        $out = (preg_match('/^\d+\.\d+\.\d+$/', $ver) && $asset) ? [
+            'version' => $ver,
+            'package' => (string) $asset['url'],
+            'sha256'  => preg_match('/^sha256:([0-9a-f]{64})$/', (string) ($asset['digest'] ?? ''), $m) ? $m[1] : '',
+            'notes'   => (string) ($d['body'] ?? ''),
+            'date'    => (string) ($d['published_at'] ?? ''),
+        ] : ['error' => 'The latest GitHub release has no watchsync.zip.'];
+    } else {
+        $out = ['error' => is_wp_error($res) ? 'Could not reach GitHub: ' . $res->get_error_message()
+            : ($code === 401 ? 'GitHub rejected the token. It may have expired or been revoked.'
+            : ($code === 404 ? 'No release found, or the token cannot read ' . WATCHSYNC_REPO . '.'
+            : 'GitHub answered HTTP ' . $code . '.'))];
+    }
+    set_site_transient('watchsync_gh_release', $out, isset($out['error']) ? 30 * MINUTE_IN_SECONDS : 6 * HOUR_IN_SECONDS);
+    return $out;
+}
+
+/* Tell WordPress about new versions. "Update URI" in the header routes the check here
+   and stops WordPress.org from offering some other plugin that happens to share the name. */
+add_filter('update_plugins_github.com', function ($update, $data, $file) {
+    if ($file !== plugin_basename(__FILE__)) return $update;
+    $rel = watchsync_gh_latest();
+    if (empty($rel['version'])) return $update;
+    return [
+        'id' => 'github.com/' . WATCHSYNC_REPO, 'slug' => 'watchsync', 'plugin' => $file,
+        'version' => $rel['version'], 'url' => 'https://github.com/' . WATCHSYNC_REPO,
+        'package' => $rel['package'], 'requires' => '6.0', 'requires_php' => '8.0',
+    ];
+}, 10, 3);
+
+/* Download the zip: ask the API (with the token) for the asset, which answers with a
+   short-lived signed link; fetch that without the token, then verify the checksum. */
+add_filter('upgrader_pre_download', function ($reply, $package) {
+    if ($reply !== false || !is_string($package) || !str_starts_with($package, WATCHSYNC_ASSET_PREFIX)) return $reply;
+    if (watchsync_gh_token() === '') return new WP_Error('watchsync_token', 'WatchSync: no GitHub token saved (Settings > WatchSync).');
+
+    $res = wp_remote_get($package, ['timeout' => 15, 'redirection' => 0,
+        'headers' => watchsync_gh_headers('application/octet-stream')]);
+    if (is_wp_error($res)) return $res;
+    $code = (int) wp_remote_retrieve_response_code($res);
+    $loc = wp_remote_retrieve_header($res, 'location');
+    $loc = is_array($loc) ? (string) reset($loc) : (string) $loc;
+
+    if ($code >= 300 && $code < 400 && str_starts_with($loc, 'https://')) {
+        $file = download_url($loc, 300);
+    } elseif ($code === 200) {
+        $file = wp_tempnam('watchsync.zip');
+        file_put_contents($file, wp_remote_retrieve_body($res));
+    } else {
+        return new WP_Error('watchsync_download', 'WatchSync: GitHub answered HTTP ' . $code . ' for the update.');
+    }
+    if (is_wp_error($file)) return $file;
+
+    $rel = watchsync_gh_latest();
+    if (($rel['package'] ?? '') === $package && !empty($rel['sha256'])
+        && !hash_equals($rel['sha256'], (string) hash_file('sha256', $file))) {
+        @unlink($file);
+        return new WP_Error('watchsync_checksum', 'WatchSync: the downloaded update failed its checksum, so it was not installed.');
+    }
+    return $file;
+}, 10, 2);
+
+/* Install new versions automatically (WordPress checks twice a day). */
+add_filter('auto_update_plugin', function ($update, $item) {
+    return (is_object($item) && ($item->plugin ?? '') === plugin_basename(__FILE__)) ? true : $update;
+}, 10, 2);
+
+/* "View details" in the plugin list. */
+add_filter('plugins_api', function ($res, $action, $args) {
+    if ($action !== 'plugin_information' || ($args->slug ?? '') !== 'watchsync') return $res;
+    $rel = watchsync_gh_latest();
+    return (object) [
+        'name' => 'WatchSync', 'slug' => 'watchsync',
+        'version' => $rel['version'] ?? WATCHSYNC_VERSION,
+        'author' => '<a href="https://jongle.me">Jongle</a>',
+        'homepage' => 'https://github.com/' . WATCHSYNC_REPO,
+        'requires' => '6.0', 'requires_php' => '8.0',
+        'last_updated' => $rel['date'] ?? '',
+        'sections' => ['changelog' => nl2br(esc_html($rel['notes'] ?? ($rel['error'] ?? '')))],
+    ];
+}, 10, 3);
+
+add_action('update_option_watchsync_github_token', fn() => delete_site_transient('watchsync_gh_release'));
+add_action('add_option_watchsync_github_token', fn() => delete_site_transient('watchsync_gh_release'));
+
+add_action('admin_post_watchsync_check_updates', function () {
+    if (!current_user_can('update_plugins')) wp_die('Not allowed.', 403);
+    check_admin_referer('watchsync_check_updates');
+    watchsync_gh_latest(true);
+    delete_site_transient('update_plugins');
+    wp_update_plugins();
+    wp_safe_redirect(admin_url('options-general.php?page=watchsync'));
+    exit;
 });
 
 /* ============================== APP =============================== */

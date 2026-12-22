@@ -33,8 +33,13 @@ The plugin is the snippet transform plus a header and WordPress glue
 (`PLUGIN_GLUE` in `build.py`): Settings → WatchSync for the TMDB key (option
 `watchsync_tmdb_key`), and `watchsync_db_file()`, which moves an existing
 snippet database into the private folder on first run. Bump `PLUGIN_VERSION`
-in `build.py` for each plugin release. `dist/watchsync.zip` is gitignored —
-attach it to a GitHub release instead.
+in `build.py` for each plugin release. `dist/watchsync.zip` is gitignored;
+`.github/workflows/release.yml` builds it and publishes release `vX.Y.Z` on any
+push to `main` that carries a new `PLUGIN_VERSION`. The plugin's `SELF-UPDATER`
+(`PLUGIN_UPDATER` in `build.py`) reads those releases with a read-only GitHub
+token saved in Settings → WatchSync (the repo is private) and auto-installs
+them. The token only ever goes to api.github.com; the zip is fetched from
+GitHub's signed link without it and checked against the release SHA-256.
 
 `build.py` applies exactly three substitutions (bootstrap wrapper, the XHR URL
 that must retain `?watchsync=1`, header docs) plus a trailing `exit; });`. If an
@@ -324,8 +329,10 @@ aesthetic assumed — ask before any significant restyle.
 
 1. Edit `watchsync.php`.
 2. `python3 build.py` — confirm "all checks passed".
-3. Plugin: give the user `dist/watchsync.zip` (Plugins → Add New → Upload,
-   which replaces the installed version). Snippet: give the user
+3. Plugin: bump `PLUGIN_VERSION` + changelog, commit, push to `main`. The
+   release workflow publishes it and the site updates itself (or the user
+   clicks "Check for updates now"). Manual fallback: upload `dist/watchsync.zip`
+   (Plugins → Add New → Upload, which replaces the installed version). Snippet: give the user
    `dist/watchsync-snippet.php`. They replace the snippet body in
    WordPress → Snippets, **omitting the opening `<?php` line**, set to "Run
    snippet everywhere", and save.

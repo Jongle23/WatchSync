@@ -1,0 +1,41 @@
+# Publishes a GitHub release (tag vX.Y.Z + watchsync.zip) whenever
+# PLUGIN_VERSION in build.py is bumped on main. Installed plugins check
+# these releases and update themselves; see SELF-UPDATER in build.py.
+name: Release plugin
+
+on:
+  push:
+    branches: [main]
+    paths: [build.py, watchsync.php, LICENSE.md, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check dist/ is current, then build and lint
+        run: |
+          python3 build.py --check
+          python3 build.py
+
+      - name: Publish the release if this version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(python3 -c "import build; print(build.PLUGIN_VERSION)")
+          if gh release view "v$V" >/dev/null 2>&1; then
+            echo "v$V is already released; nothing to do."
+            exit 0
+          fi
+          awk -v h="= $V =" '$0 == h {f=1; next} /^= / {f=0} /^Built by/ {f=0} f' dist/watchsync/readme.txt > notes.md
+          gh release create "v$V" dist/watchsync.zip \
+            --title "WatchSync $V" --notes-file notes.md --target "$GITHUB_SHA"

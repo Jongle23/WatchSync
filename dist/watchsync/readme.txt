@@ -4,7 +4,7 @@ Tags: watch party, tv tracker, anime, plex, progress
 Requires at least: 6.0
 Tested up to: 6.8
 Requires PHP: 8.0
-Stable tag: 1.1.1
+Stable tag: 1.2.0
 License: WatchSync Source Available License
 
 Keep the whole room on the same episode. Group watch-progress tracking for TV, anime and movies, with optional Plex sync.
@@ -23,10 +23,14 @@ Requires the PDO SQLite PHP extension and outbound HTTPS.
 2. Plugins > Add New > Upload Plugin, choose watchsync.zip, then Activate.
 3. Visit yoursite.com/?watchsync=1.
 4. Optional: add a TMDB API key under Settings > WatchSync.
+5. For automatic updates, add a read-only GitHub token under Settings > WatchSync.
 
 An existing Code Snippets database (wp-content/uploads/watchsync.sqlite) is moved into a private folder on activation, keeping all accounts, rooms and progress.
 
 == Changelog ==
+
+= 1.2.0 =
+* Automatic updates from the WatchSync GitHub releases (add a read-only GitHub token under Settings > WatchSync).
 
 = 1.1.1 =
 * Anime search works again: now uses AniList, replacing the Jikan API that shut down in October 2026. Anime already tracked is unaffected.
